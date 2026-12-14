@@ -115,6 +115,12 @@ export class WindowWatch {
     }
   }
 
+  taskFor(threadId: unknown, projectId: string) {
+    if (process.env.PROJECT_CONTEXT_SESSION_WINDOW === '0' || typeof threadId !== 'string') return;
+    const binding = this.bindings.get(key(projectId,threadId));
+    if (binding && Date.now()-binding.lastActive < idle) return binding.taskId;
+  }
+
   unbind(projectId: string, taskId: string) {
     for (const [id,b] of this.bindings) {
       if (b.projectId !== projectId || b.taskId !== taskId) continue;

@@ -77,28 +77,60 @@ it("renders estimated window and budget limits and clears missing snapshots", ()
   expect(host.replaceChildren).toHaveBeenCalledTimes(2);
 });
 
-it("displays known repeat comparisons and warns when budget omits warnings", () => {
-  const tips = new Function(MONITOR_JS + "\nreturn monitorTips;")();
-  const sample = { repeats: 3, same: 1, changed: 0, unknown: 2, compact: 4, contexts: 4, truncated: 2 };
-  expect(tips(sample).join("")).not.toContain("遗漏文件");
-  const detail = tips({...sample, detailed: 2, omittedFiles: 3, omittedWarnings: 1, omittedEvidence: 6, shortened: 2}).join("");
-  expect(detail).toContain("结果相同 1 次，变化 0 次，未知 2 次");
-  expect(detail).toContain("2 次精简明细中，遗漏文件 3 条、警告 1 条、证据 6 条，缩短预览 2 条");
-  expect(detail).toContain("部分警告未返回");
-  const quality = tips({...sample,queries:5},{first:4,complete:3,observedTruncated:1,rechecked:1,sameContexts:1,sameTokens:450}).join('');
-  expect(quality).toMatch(/75.0%.*100.0%.*450 Token.*20.0%/);
+it("highlights failures, missed warnings and slow tools with enough observations", () => {
+  const tips = new Function(MONITOR_JS + " return monitorTips;")();
+  expect(tips({}, {}, [])).toEqual([]);
+  const lines = tips({p95:100,failed:1,omittedWarnings:2,repeats:3,same:1,changed:0,unknown:2},
+    {sameContexts:1,sameTokens:450},[{tool:"rare",calls:1,p95:999},{tool:"open",failed:1,calls:8,p95:500}]).join('');
+  expect(lines).toMatch(/open × 1.*遗漏 2 条警告.*open 500 ms.*相同 1，变化 0，未知 2.*450 Token/);
+  expect(lines).not.toContain('rare');
 });
 
-it("keeps totals in the donut and sorts latency without changing the call order", () => {
+it("labels measured phases, budget groups and linked tasks only when observed", () => {
+  const tips = new Function(MONITOR_JS + " return monitorTips;")();
+  expect(tips({}, {}, [], { budgets: [], timedCalls: 0, linkedQueries: 0 })).toEqual([]);
+  const lines = tips({}, {}, [], { timedCalls: 3, slowest: { tool: "project_context", ms: 170, phase: {stage:"ready", ms:152.34} },
+    budgets: [{source:"manual",calls:4,cuts:2},{source:"session",calls:2,cuts:0}], linkedQueries:5,linkedTasks:3,contextTasks:2 });
+  expect(lines.join(" ")).toMatch(/索引准备 152.3 ms.*手动 2\/4.*窗口调整 0\/2.*5 次检索关联到 3 个任务，其中 2 个成功组装/);
+});
+
+it("uses paired budgets and only known usage samples on the dashboard", () => {
+  const element = (_tag?:string,_cls?:string,text?:string) => ({text,style:{setProperty:vi.fn()}, append:vi.fn(), setAttribute:vi.fn(), replaceChildren:vi.fn()});
+  const metrics = element(), quality = element();
+  const render = new Function('document','element','formatDate', MONITOR_JS +
+    ' drawMonitorTrend = renderToolRanking = renderRecent = function() {}; return renderMonitor;')(
+    {getElementById:(id:string)=>id==='mon-metrics'?metrics:id==='mon-quality'?quality:element()}, element, String);
+  render({summary:{calls:10,failed:0,queries:8,same:2,contexts:4,tokens:900},quality:{first:4,complete:3},
+    efficiency:{tokenSamples:3,budgetUsed:200,budgetTotal:500,budgetSamples:1,cutSamples:2,cuts:0},trend:[{calls:10}],tools:[],recent:[]});
+  const values = (host:ReturnType<typeof element>)=>host.replaceChildren.mock.calls[0]!.map(card=>card.append.mock.calls[0][1].text);
+  expect(values(metrics).slice(2)).toEqual(['75.0%','25.0%','300']);
+  expect(values(quality).slice(0,3)).toEqual(['0.0%','—','40.0%']);
+});
+
+it("filters recent calls without counting a failed search as empty", () => {
+  const table = vi.fn();
+  const filter = {value:'empty'};
+  const rows = [{tool:'project_search',failed:true,returned:0},{tool:'project_context',returned:0},{tool:'task_start',returned:0}];
+  const render = new Function('document','table','rows','projectById','formatDate',MONITOR_JS +
+    ' monitorRecent=rows; monitorTable=table; return renderRecent;')({getElementById:(id:string)=>id==='mon-filter'?filter:{}},table,rows,()=>null,String);
+  render();
+  expect(table.mock.calls[0]![2]).toHaveLength(1);
+  expect(table.mock.calls[0]![2][0][2]).toBe('project_context');
+  filter.value='failed';
+  render();
+  expect(table.mock.calls[1]![2][0][2]).toBe('project_search');
+});
+
+it("sorts latency without changing the call order", () => {
   const tools = Array.from({length:6}, (_,i) => ({tool:"tool"+i,calls:6-i,p95:i*10}));
   const render = vi.fn();
-  const groups = new Function("document", "render", "tools", MONITOR_JS +
-    "\nmonitorTools=tools; monitorTable=render; renderToolRanking(); return monitorGroups(tools);")(
+  new Function("document", "render", "tools", MONITOR_JS +
+    " monitorTools=tools; monitorTable=render; renderToolRanking();")(
     {getElementById:()=>({value:"p95"})},render,tools);
-  expect(groups).toEqual([...tools.slice(0,4),{tool:"其他",calls:3}]);
   expect(render.mock.calls[0]![2][0][0]).toBe("tool5");
   expect(tools[0]!.tool).toBe("tool0");
 });
+
 
 it("inherits the workspace theme without a monitor-specific switch", () => {
   expect(UI_HTML).not.toContain('id="mon-theme"');

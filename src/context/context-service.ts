@@ -1,4 +1,5 @@
 import type { SqliteDatabase } from "../storage/database.js";
+import { markStage } from '../monitor/trace.js';
 import type { ProjectRecord } from "../projects/project-service.js";
 import { getMemory, type MemoryRecord } from "../memory/memory-service.js";
 import { listTasks, type TaskRecord } from "../tasks/task-service.js";
@@ -94,6 +95,7 @@ export function collectProjectContext(
     excludeTaskSummaries: !recallSummaries,
   });
   const codeHits = searched.filter((hit) => hit.kind !== "memory");
+  markStage('search');
   const applications=applicationTargets(db,task);
   // Reviewed entity evidence can establish an external application identity,
   // but never bypass a repository file scope. Discover it before lexical filters.
@@ -170,15 +172,20 @@ export function collectProjectContext(
     ...(entityEvidence.has(memory.id) ? { entityRecall: entityEvidence.get(memory.id)! } : {}),
   }));
   const taskTokens = tokens(task);
-  const rankMemory = (memory: MemoryRecord): number => {
-    if (!accepts(memory)) return Number.NEGATIVE_INFINITY;
+  // Scope checks and tokenization are invariant for this request. Avoid repeating
+  // them in every comparator and again for each category after grouping.
+  const scores = new Map<string,number>();
+  const scoreAccepted = (memory: MemoryRecord): number => {
     if (memory.type === "task-summary") {
       return recallSummaries && summaryMatches(memory, task) ? 100 : Number.NEGATIVE_INFINITY;
     }
     return (memoryScores.get(memory.id) ?? 0) * 100 + (memory.scope.length ? 1 : 0)
       + taskOverlap(taskTokens, `${memory.title} ${memory.content} ${memory.scope.join(" ")}`);
   };
-  const ranked = groupIdenticalMemories([...memories].filter(accepts).sort((a, b) => (
+  const accepted = memories.filter(accepts);
+  for (const memory of accepted) scores.set(memory.id,scoreAccepted(memory));
+  const rankMemory = (memory: MemoryRecord) => scores.get(memory.id)!;
+  const ranked = groupIdenticalMemories(accepted.sort((a, b) => (
     rankMemory(b) - rankMemory(a) || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id)
   )));
   const staleCount = count(db, "SELECT COUNT(*) AS count FROM memories WHERE status IN ('stale', 'conflicted')");
@@ -209,7 +216,9 @@ export function collectProjectContext(
 
   if (entityMatches.truncated) warnings.push("Entity recall reached its bounded inventory or result limit; some confirmed knowledge was omitted. Use the entity graph to inspect it.");
   // Expanded matches inform code navigation only, after all memory scope checks.
+  markStage('memory');
   const files = rankFiles(db, task, codeHits, SEARCH_HIT_CANDIDATE_LIMIT, ranking, semantic).ranked;
+  markStage('search');
   const context: ProjectContext = {
     project: { id: project.id, name: project.name, rootPath: project.rootPath, remoteUrl: project.remoteUrl },
     task,
@@ -225,7 +234,7 @@ export function collectProjectContext(
     userMemories: rankUserMemories(userMemories, task).slice(0, 50),
     activeTasks: rankTasks(listTasks(db, "in_progress", TASK_CANDIDATE_LIMIT), taskTokens).slice(0, TASK_CONTEXT_LIMIT),
     relevant: [],
-    codeRelations: relatedCode(db, files.flatMap(file => file.hits)),
+    codeRelations: [],
     warnings,
     budget: { requestedTokens: budgetTokens, usedTokens: 0, truncated: false },
   };
@@ -244,6 +253,9 @@ export function collectProjectContext(
     ...files.flatMap(({ hits, score, reasons }) =>
       hits[0] ? [{ ...hits[0], score, reasons }] : []),
   ].sort((a, b) => b.score - a.score).slice(0, SEARCH_HIT_CANDIDATE_LIMIT);
+  markStage('memory');
+  context.codeRelations = relatedCode(db, files.flatMap(file => file.hits));
+  markStage('relations');
   return { context, files };
 }
 

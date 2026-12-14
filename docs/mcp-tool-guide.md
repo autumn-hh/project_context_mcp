@@ -2,7 +2,11 @@
 
 进入仓库先调用 `storage_status` 和 `project_open`，后续本地调用复用返回的 `projectId`。日常开发先用 `project_context` 获取任务背景，需要定位文件时用 `project_find_files`，需要核对原文时用 `project_search`。已有充分证据就可以开始工作，无需遍历整套工具。
 
-例如要「给订单页增加支付时间筛选」，把整句话作为 `project_context.task`，查看项目约束和代码线索。要比较多个候选文件时，将同一句话传给 `project_find_files.query`。再用实际找到的字段名检索定义与引用。推荐分数表示相对排序，修改前应核对源文件和行号。
+日常打开可选 `project_open(mode="auto")`，复用健康的监听和近期索引。首次检索使用 `format="compact"`，省略 `budgetTokens` 以允许动态调整。显式预算保持固定。先看警告和 `budget.omitted`，再按 `next` 建议补查。建议不会自动发起调用。
+
+例如要「给订单页增加支付时间筛选」，把整句话作为 `project_context.task`，核对约束、命中文件和行号，再检查调用方与测试。缺路径时用 `project_find_files`，缺具体字段或异常原文时用 `project_search`。如果提示规则或警告遗漏，先缩小范围复核。
+
+四个检索工具均可传入当前任务的 `taskId`，仅供本地监测。Codex 同一连接、线程和项目有有效任务绑定时可自动关联，显式 ID 优先。监测只保存任务关联摘要、阶段耗时和预算等统计，旧数据缺少的采样无法补算。关联率反映检索覆盖，无法证明模型采纳了建议或节省了多少时间。
 
 ## 一次获取前后端线索
 

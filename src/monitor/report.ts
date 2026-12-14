@@ -1,7 +1,16 @@
 import type { CallEvent } from "./store.js";
+import type { CallTrace } from "./trace.js";
 
 export const REPEAT_WINDOW_MS = 5 * 60_000;
 const BUCKETS = 24;
+
+function longestStage(stages: CallTrace["stages"]) {
+  let longest: { stage: string; ms: number } | null = null;
+  for (const [stage, ms] of Object.entries(stages ?? {})) {
+    if (!longest || ms > longest.ms) longest = { stage, ms };
+  }
+  return longest;
+}
 
 function accumulator() {
   return { durations: [] as number[], failed: 0, repeats: 0 };
@@ -21,21 +30,34 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
   const width = span / BUCKETS;
   const buckets = Array.from({ length: BUCKETS }, (_, index) => ({
     at: start + index * width, ...accumulator(), queries: 0, contexts: 0, tokens: 0,
+    tokenSamples: 0, first: 0, complete: 0, same: 0,
   }));
   const latest = new Map<string, CallEvent>();
   const pending = new Map<string, number>();
   const quality = { first:0, complete:0, observedTruncated:0, rechecked:0, sameContexts:0, sameTokens:0 };
+  const efficiency = { tokenSamples: 0, budgetUsed: 0, budgetTotal: 0, budgetSamples: 0, cutSamples: 0, cuts: 0 };
   let latestCompact: CallEvent | undefined;
   const overall = accumulator();
   const byTool = new Map<string, ReturnType<typeof accumulator>>();
   const counts = { queries: 0, contexts: 0, compact: 0, tokens: 0, truncated: 0, empty: 0,
     same: 0, changed: 0, unknown: 0, detailed: 0, omittedFiles: 0, omittedWarnings: 0, omittedEvidence: 0, shortened: 0 };
   type Comparison = "same" | "changed" | "unknown" | null;
-  const recent: (Omit<CallEvent, "fingerprint" | "resultDigest"> & { repeat: boolean; comparison: Comparison })[] = [];
+  type Phase = ReturnType<typeof longestStage>;
+  const recent: (Omit<CallEvent, "fingerprint" | "resultDigest" | "trace"> & {
+    repeat: boolean; comparison: Comparison; phase: Phase; budgetSource: string | null; taskLinked: boolean;
+  })[] = [];
+  const linkedTasks = new Set<string>();
+  const contextTasks = new Set<string>();
+  let linkedQueries = 0, timedCalls = 0;
+  let omittedRules = 0;
+  let slowest: { tool: string; ms: number; phase: NonNullable<Phase> } | null = null;
+  const budgets = new Map<string, { source: string; calls: number; cuts: number }>();
 
   for (const event of events) {
     const { at, tool, projectId, fingerprint, failed, ms, compact, tokens, truncated, returned } = event;
     if (at > now) break;
+    const bucket = at < start ? undefined : buckets[Math.min(BUCKETS - 1, Math.floor((at - start) / width))];
+    const hasTokens = tokens !== null && Number.isSafeInteger(tokens) && tokens >= 0;
     let comparison: Comparison = null;
     if (fingerprint !== null) {
       const key = JSON.stringify([projectId, tool, fingerprint]);
@@ -49,14 +71,18 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
         comparison = failed || previous.failed || !event.resultDigest || !previous.resultDigest ? "unknown"
           : event.resultDigest === previous.resultDigest ? "same" : "changed";
       }
-      if (at >= start && !failed && tool === 'project_context') {
-        if (comparison === 'same' && tokens !== null) {
+      if (bucket && !failed && tool === 'project_context') {
+        if (comparison === 'same' && hasTokens) {
           quality.sameContexts++;
           quality.sameTokens += tokens;
         }
         if (compact && !comparison && truncated != null && event.shortened != null) {
           quality.first++;
-          if (!truncated && event.shortened === 0) quality.complete++;
+          bucket.first++;
+          if (!truncated && event.shortened === 0) {
+            quality.complete++;
+            bucket.complete++;
+          }
           // Only include first calls with a full five-minute observation window.
           if (truncated && at <= now - REPEAT_WINDOW_MS) {
             quality.observedTruncated++;
@@ -66,11 +92,23 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
       }
       latest.set(key, event);
     }
-    if (at < start) continue;
+    if (!bucket) continue;
+    const { taskHash, budgetSource, stages } = event.trace ?? {};
+    const phase = longestStage(stages);
+    if (phase) {
+      timedCalls++;
+      if (!slowest || ms > slowest.ms) slowest = { tool, ms, phase };
+    }
+    const taskLinked = fingerprint !== null && !!taskHash;
+    if (taskLinked) {
+      linkedQueries++;
+      linkedTasks.add(taskHash);
+      if (tool === "project_context" && !failed) contextTasks.add(taskHash);
+    }
     const repeat = comparison !== null;
     if (comparison) counts[comparison]++;
 
-    const bucket = buckets[Math.min(BUCKETS - 1, Math.floor((at - start) / width))]!;
+    if (comparison === 'same') bucket.same++;
     const group = byTool.get(tool) ?? accumulator();
     byTool.set(tool, group);
     for (const stats of [group, overall, bucket]) {
@@ -86,14 +124,35 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
     const { omittedFiles, omittedWarnings, omittedEvidence, shortened } = event;
     if (tool === "project_context" && !failed) {
       counts.contexts++;
-      counts.tokens += tokens ?? 0;
       bucket.contexts++;
-      bucket.tokens += tokens ?? 0;
+      if (hasTokens) {
+        counts.tokens += tokens;
+        bucket.tokens += tokens;
+        efficiency.tokenSamples++;
+        bucket.tokenSamples++;
+        // Use matched pairs only. Legacy records can lack a window sample.
+        const requested = event.trace?.requestedTokens ?? event.sample?.requestedTokens;
+        if (requested !== undefined && Number.isSafeInteger(requested) && requested > 0) {
+          efficiency.budgetUsed += tokens;
+          efficiency.budgetTotal += requested;
+          efficiency.budgetSamples++;
+        }
+      }
       if (compact) {
+        omittedRules += event.trace?.omittedRules ?? 0;
         counts.compact++;
         latestCompact = event;
       }
-      if (truncated) counts.truncated++;
+      if (typeof truncated === 'boolean') {
+        efficiency.cutSamples++;
+        if (truncated) counts.truncated++;
+        if (budgetSource) {
+          const group = budgets.get(budgetSource) ?? { source: budgetSource, calls: 0, cuts: 0 };
+          group.calls++;
+          if (truncated) group.cuts++;
+          budgets.set(budgetSource, group);
+        }
+      }
       if (compact && omittedFiles != null && omittedWarnings != null && omittedEvidence != null && shortened != null) {
         counts.detailed++;
         counts.omittedFiles += omittedFiles;
@@ -103,17 +162,21 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
       }
     }
     recent.push({ at, tool, projectId, ms, failed, repeat, comparison, compact, tokens, truncated, returned,
+      phase, budgetSource: budgetSource ?? null, taskLinked,
       omittedFiles: omittedFiles ?? null, omittedWarnings: omittedWarnings ?? null,
       omittedEvidence: omittedEvidence ?? null, shortened: shortened ?? null });
   }
   const trend = buckets.map(bucket => {
-    const { at, queries, contexts, tokens } = bucket;
+    const { at, queries, contexts, tokens, tokenSamples, first, complete, same } = bucket;
     const { calls, failed, repeats, p95 } = summarize(bucket);
-    return { at, calls, failed, repeats, p95, queries, contexts, tokens };
+    return { at, calls, failed, repeats, p95, queries, contexts, tokens, tokenSamples, first, complete, same };
   });
   const tools = Array.from(byTool, ([tool, stats]) => ({ tool, ...summarize(stats) }))
     .sort((a, b) => b.calls - a.calls || a.tool.localeCompare(b.tool));
   const session = latestCompact?.sample ? { ...latestCompact.sample, tokens: latestCompact.tokens,
     projectId: latestCompact.projectId, at: latestCompact.at } : null;
-  return { now, enabled, session, quality, summary: { ...summarize(overall), ...counts }, trend, tools, recent: recent.slice(-50).reverse() };
+  efficiency.cuts = counts.truncated;
+  const diagnostics = { omittedRules, timedCalls, slowest, linkedQueries, linkedTasks: linkedTasks.size, contextTasks: contextTasks.size,
+    budgets: [...budgets.values()].sort((a, b) => b.cuts - a.cuts || b.calls - a.calls) };
+  return { now, enabled, session, quality, efficiency, diagnostics, summary: { ...summarize(overall), ...counts }, trend, tools, recent: recent.slice(-50).reverse() };
 }

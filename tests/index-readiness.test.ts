@@ -56,6 +56,21 @@ describe("managed index readiness", () => {
     expect(app.search(id, "fastkeyword").length).toBeGreaterThan(0);
   });
 
+  it("auto waits for an in-flight fast reconciliation without scanning twice", async () => {
+    await app.prepareProject(id);
+    stopAllProjectWatches();
+    await writeFile(path, "sharedrefreshkeyword");
+    const index = vi.spyOn(ProjectContextApp.prototype, "index");
+    expect((await app.prepareProject(id, "fast")).freshness).toBe("refreshing");
+    const running = app.watchFlush(id);
+    expect(app.watchList()[0].indexing).toBe(true);
+    const opened = await app.prepareProject(id, "auto");
+    await running;
+    expect(opened).toMatchObject({ freshness: "tracked", managedIndex: null, watch: { pending: false } });
+    expect(index).toHaveBeenCalledTimes(1);
+    expect(app.search(id, "sharedrefreshkeyword").length).toBeGreaterThan(0);
+  });
+
   it("verifies replaced content with identical size and mtime", async () => {
     const stamp = new Date("2025-01-01T00:00:00Z");
     await utimes(path, stamp, stamp);

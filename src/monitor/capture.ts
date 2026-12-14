@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { loadGlobalConfig } from "../config/paths.js";
 import { recordCall, windowSample, type CallEvent } from "./store.js";
+import { withTrace, type CallTrace } from "./trace.js";
 
 const retrieval = new Set(["project_context", "project_find_files", "project_search", "project_search_enhanced"]);
 export function monitorEnabled() {
@@ -22,7 +23,7 @@ function count(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-function eventFor(tool: string, input: unknown, output: unknown, start: number): CallEvent {
+function eventFor(tool: string, input: unknown, output: unknown, start: number, trace: CallTrace): CallEvent {
   const at = Date.now();
   const ms = Math.round(performance.now() - start);
   const args = fields(input);
@@ -47,10 +48,23 @@ function eventFor(tool: string, input: unknown, output: unknown, start: number):
     ? data.intent : null;
   const items = tool === "project_search" ? result : tool === "project_search_enhanced" ? data.hits : data.files ?? data.relevant;
   const query = retrieval.has(tool);
+  const projectId = typeof id === "string" && /^prj_[a-f0-9]{32}$/.test(id) ? id : null;
+  const { taskId, ...queryArgs } = args;
+  if (query && projectId && typeof taskId === "string" && /^task_[a-f0-9]{32}$/.test(taskId)) {
+    trace.taskHash = createHash("sha256").update(JSON.stringify([projectId, taskId])).digest("hex");
+  }
+  if (context) {
+    const requested = count(budget.requestedTokens);
+    if (requested) trace.requestedTokens = requested;
+    trace.budgetSource = args.budgetTokens != null ? "manual"
+      : sample && sample.success && sample.data.adjustedLimit < sample.data.originalLimit ? "session"
+      : count(budget.historyBoost) ? "history" : budget.automatic === true ? "automatic" : "default";
+  }
   return {
     at, ms, tool, failed,
-    projectId: typeof id === "string" && /^prj_[a-f0-9]{32}$/.test(id) ? id : null,
-    fingerprint: query ? createHash("sha256").update(JSON.stringify(args, Object.keys(args).sort())).digest("hex") : null,
+    projectId,
+    ...(Object.keys(trace).length ? {trace} : {}),
+    fingerprint: query ? createHash("sha256").update(JSON.stringify(queryArgs, Object.keys(queryArgs).sort())).digest("hex") : null,
     resultDigest: query && !failed && result != null ? digest(tool, result) : null,
     compact: context ? compact : null,
     historyIntent,
@@ -69,14 +83,15 @@ function eventFor(tool: string, input: unknown, output: unknown, start: number):
 export async function measureCall<T>(tool: string, input: unknown, invoke: () => T): Promise<Awaited<T>> {
   if (!monitorEnabled()) return await invoke();
   const start = performance.now();
+  const trace: CallTrace = {};
   let output: unknown;
   try {
-    const result = await invoke();
+    const result = await (retrieval.has(tool) || tool === 'project_open' ? withTrace(trace, invoke) : invoke());
     output = result;
     return result;
   } finally {
     try {
-      const event = eventFor(tool, input, output, start);
+      const event = eventFor(tool, input, output, start, trace);
       recordCall((await loadGlobalConfig()).storageRoot, event);
     } catch {
       // Monitoring must never replace a tool result or mask its exception.

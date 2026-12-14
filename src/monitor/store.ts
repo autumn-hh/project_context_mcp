@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import * as z from "zod/v4";
+import { traceSchema, type CallTrace } from "./trace.js";
 
 // Only persist the numeric budget observations and source, never thread IDs or session content.
 export const windowSample = z.object({
@@ -27,12 +28,14 @@ export type CallEvent = {
   compact: boolean | null;
   tokens: number | null;
   sample?: z.infer<typeof windowSample>;
+  trace?: CallTrace;
   truncated: boolean | null;
   returned: number | null;
 };
 
 type StoredCall = Omit<CallEvent, "failed" | "compact" | "truncated"> & {
   windowJson?: string | null;
+  traceJson?: string | null;
   failed: number;
   compact: number | null;
   truncated: number | null;
@@ -41,7 +44,7 @@ type StoredCall = Omit<CallEvent, "failed" | "compact" | "truncated"> & {
 export const FILE = "mcp-calls.sqlite";
 const WEEK = 7 * 24 * 60 * 60 * 1000;
 const LIMIT = 10_000;
-const extraColumns = ["resultDigest", "omittedFiles", "omittedWarnings", "omittedEvidence", "shortened", "windowJson", "historyIntent"];
+const extraColumns = ["resultDigest", "omittedFiles", "omittedWarnings", "omittedEvidence", "shortened", "windowJson", "historyIntent", "traceJson"];
 
 function columns(db: Database.Database) {
   return new Set(db.prepare<[], {name: string}>("PRAGMA table_info(calls)").all().map(row => row.name));
@@ -63,19 +66,19 @@ export function recordCall(root: string, event: CallEvent): void {
         ); CREATE INDEX IF NOT EXISTS calls_at ON calls(at);`);
         const existing = columns(db);
         for (const name of extraColumns) {
-          const type = name === "resultDigest" || name === "windowJson" || name === "historyIntent" ? "TEXT" : "INTEGER";
+          const type = name === "resultDigest" || name.endsWith("Json") || name === "historyIntent" ? "TEXT" : "INTEGER";
           if (!existing.has(name)) db.exec(`ALTER TABLE calls ADD COLUMN ${name} ${type}`);
         }
         db.exec("CREATE INDEX IF NOT EXISTS calls_history ON calls(projectId, historyIntent, at DESC, id DESC) WHERE historyIntent IS NOT NULL");
         db.prepare(`INSERT INTO calls (at, tool, projectId, ms, failed, fingerprint, compact, tokens, truncated, returned,
-          resultDigest, omittedFiles, omittedWarnings, omittedEvidence, shortened, windowJson, historyIntent)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+          resultDigest, omittedFiles, omittedWarnings, omittedEvidence, shortened, windowJson, historyIntent, traceJson)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
           event.at, event.tool, event.projectId, event.ms, Number(event.failed), event.fingerprint,
           event.compact === null ? null : Number(event.compact), event.tokens,
           event.truncated === null ? null : Number(event.truncated), event.returned,
           event.resultDigest ?? null, event.omittedFiles ?? null, event.omittedWarnings ?? null,
           event.omittedEvidence ?? null, event.shortened ?? null,
-          event.sample ? JSON.stringify(event.sample) : null, event.historyIntent ?? null,
+          encode(windowSample, event.sample), event.historyIntent ?? null, encode(traceSchema, event.trace),
         );
         db.prepare("DELETE FROM calls WHERE at < ?").run(Date.now() - WEEK);
         db.prepare(`DELETE FROM calls WHERE id IN (
@@ -103,10 +106,11 @@ export function readCalls(root: string, since: number, projectId?: string): Call
       SELECT at, tool, projectId, ms, failed, fingerprint, compact, tokens, truncated, returned${extra.map(name => ", " + name).join("")}
       FROM calls WHERE at >= ? AND (? IS NULL OR projectId = ?) ORDER BY at, id
     `).all(Math.max(since, Date.now() - WEEK), projectId ?? null, projectId ?? null);
-    return rows.map(({ windowJson, historyIntent, ...row }) => ({
+    return rows.map(({ windowJson, traceJson, historyIntent, ...row }) => ({
       ...row,
       ...(historyIntent ? {historyIntent} : {}),
-      ...readSample(windowJson),
+      ...decode("sample", windowSample, windowJson),
+      ...decode("trace", traceSchema, traceJson),
       failed: Boolean(row.failed),
       compact: row.compact === null ? null : Boolean(row.compact),
       truncated: row.truncated === null ? null : Boolean(row.truncated),
@@ -116,11 +120,17 @@ export function readCalls(root: string, since: number, projectId?: string): Call
   }
 }
 
-function readSample(json?: string | null) {
+function encode(schema: z.ZodType, data: unknown) {
+  if (!data) return null;
+  const result = schema.safeParse(data);
+  return result.success ? JSON.stringify(result.data) : null;
+}
+
+function decode(key: "sample" | "trace", schema: z.ZodType, json?: string | null) {
   if (json) {
     try {
-      const sample = windowSample.safeParse(JSON.parse(json));
-      if (sample.success) return { sample: sample.data };
+      const result = schema.safeParse(JSON.parse(json));
+      if (result.success) return { [key]: result.data };
     } catch { /* Keep the rest of the call if a sample is corrupt. */ }
   }
   return {};

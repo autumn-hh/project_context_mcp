@@ -242,7 +242,7 @@ export class ProjectContextApp {
     if (disabledWatches.has(projectId) || processFreshness.codeChanged()) return null;
     const project = this.projects.get(projectId);
     if (project.archivedAt) return null;
-    const watch = this.watchList().find((item) => item.projectId === projectId);
+    const watch = projectWatches.status(projectId);
     const pending = preparations.get(projectId);
     if (pending) await pending.run;
     else if (!watch || watch.rootPath !== project.rootPath || watch.lastError?.code === "WATCH_ERROR"
@@ -260,8 +260,8 @@ export class ProjectContextApp {
   async prepareProject(projectId: string, mode: "auto" | "fast" | "fresh" | "verify" = "fresh", options: IndexOptions = {}) {
     if (processFreshness.codeChanged()) throw outdatedProcessError();
     if (options.signal?.aborted) throw new ProjectContextError("INDEX_CANCELLED", "Project indexing was cancelled.");
-    const previous = this.watchList().find((item) => item.projectId === projectId);
-    const pending = preparations.get(projectId);
+    const previous = projectWatches.status(projectId);
+    let pending = preparations.get(projectId);
     const lastClean = () => this.withDb(projectId, (db) => db.prepare(
       "SELECT completed_at FROM (SELECT * FROM index_runs ORDER BY started_at DESC LIMIT 1) WHERE status='completed' AND errors_json='[]'",
     ).pluck().get() as string | undefined);
@@ -274,11 +274,16 @@ export class ProjectContextApp {
         warnings: ["Background refresh in progress. Managed searches wait for reconciliation."],
       };
     }
-    if (!pending && mode === "auto" && previous?.rootPath === watch.rootPath && watch.lastIndexAt && !watch.lastError
-        && Date.now() - Date.parse(watch.lastIndexAt) < 24 * 60 * 60 * 1000) {
+    if (!pending && mode === "auto" && previous?.rootPath === watch.rootPath && !watch.lastError
+        && (watch.lastIndexAt || watch.pending || watch.indexing)) {
+      // A fast open can already be reconciling this root before its first lastIndexAt exists.
       const flushed = await this.watchFlush(projectId);
-      const indexedAt = lastClean();
-      if (indexedAt && flushed) return { managedIndex: null, watch: flushed, freshness: "tracked", indexedAt };
+      if (flushed?.rootPath === watch.rootPath && !flushed.lastError && flushed.lastIndexAt
+          && Date.now() - Date.parse(flushed.lastIndexAt) < 24 * 60 * 60 * 1000) {
+        const indexedAt = lastClean();
+        if (indexedAt) return { managedIndex: null, watch: flushed, freshness: "tracked", indexedAt };
+      }
+      pending = preparations.get(projectId);
     }
     const verifyContent = mode === "verify";
     let managedIndex: Awaited<ReturnType<ProjectContextApp["index"]>>;

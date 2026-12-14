@@ -26,8 +26,8 @@ export const MONITOR_HTML = String.raw`
             <div id="mon-chart" aria-label="分时调用统计"></div>
           </section>
           <section class="mon-panel">
-            <div class="mon-heading"><h2>工具调用占比</h2></div>
-            <div id="mon-mix"></div>
+            <div class="mon-heading"><h2>检索与组装</h2><span id="mon-volume"></span></div>
+            <div id="mon-quality"></div>
           </section>
         </div>
         <div class="mon-bottom">
@@ -36,13 +36,13 @@ export const MONITOR_HTML = String.raw`
             <div id="mon-tools" class="mon-table" tabindex="0" role="region" aria-label="各工具表现"></div>
           </section>
           <section class="mon-panel">
-            <div class="mon-heading"><h2>最近调用</h2><span id="mon-count"></span></div>
+            <div class="mon-heading"><h2>最近调用</h2><span id="mon-count"></span><select id="mon-filter" aria-label="筛选最近调用"><option value="all">全部记录</option><option value="failed">失败</option><option value="truncated">截断</option><option value="same">同结果复查</option><option value="empty">空结果</option></select></div>
             <div id="mon-recent" class="mon-table" tabindex="0" role="region" aria-label="最近调用明细"></div>
           </section>
         </div>
-        <div class="mon-tips"><strong>运行提示</strong><ul id="mon-advice"></ul></div>
+        <div class="mon-tips" id="mon-tips" hidden><strong>重点关注</strong><ul id="mon-advice"></ul></div>
       </div>
-      <details><summary>统计口径与数据范围</summary>本机最多保留近 7 天的 10,000 条调用。5 分钟内同项目、同工具、相同参数的再次检索计为重复。按前后两次返回内容的摘要比较，忽略上下文计时与预算统计。结果相同仍需核对文件是否变更。失败或缺少摘要的记录归为未知。精简上下文只汇总有明细的样本。空结果指成功检索返回 0 条。Token 按返回的上下文估算，无法据此推算模型费用、外部 rg 调用、任务正确率或 MRR。</details>
+      <details><summary>统计口径与数据范围</summary>本机保留近 7 天最多 10,000 条调用。5 分钟内同项目、同工具、同参数再次检索计为复查。同结果复查率以全部检索为分母，可能包含必要复查。精简首查完整率只统计有明细的首次请求，无截断且未额外缩短预览计为完整，不能据此判断检索是否正确。截断后复查只统计已观察满 5 分钟的截断首查，复查须同参且成功。空结果指成功检索返回 0 条文件或命中，仍可能有其他证据。平均 Token 仅统计有用量的成功上下文，预算利用率按配对样本的组装总量除以分配总量。估算不代表模型账单或任务成功率。</details>
     </div>
   </div>
 </section>`;
@@ -68,7 +68,8 @@ export const MONITOR_CSS = String.raw`
 #monitor-view:not(:fullscreen):not(.mon-expanded) .mon-controls button { font-size:12px; font-weight:650; }
 #monitor-view:not(:fullscreen):not(.mon-expanded) .mon-controls label { font-size:12px; }
 #monitor-view:not(:fullscreen):not(.mon-expanded) .mon-table { font-size:12px; }
-#monitor-view:not(:fullscreen):not(.mon-expanded) :is(#mon-chart,#mon-mix) { height:clamp(175px,23vh,270px); }
+#monitor-view:not(:fullscreen):not(.mon-expanded) #mon-chart { height:clamp(175px,23vh,270px); }
+#monitor-view:not(:fullscreen):not(.mon-expanded) #mon-quality { min-height:clamp(175px,23vh,270px); }
 #monitor-view:is(:fullscreen,.mon-expanded) { font-size:clamp(13px,.85vw,20px); --space:clamp(12px,1.6vh,22px); }
 #monitor-view:is(:fullscreen,.mon-expanded) .mon-body { max-width:none; }
 #monitor-view:is(:fullscreen,.mon-expanded) .mon-metric strong { font-size:clamp(24px,2vw,50px); }
@@ -101,18 +102,16 @@ export const MONITOR_CSS = String.raw`
 .mon-spark i:hover { opacity:1; }
 .mon-wrap summary { cursor:pointer; width:fit-content; }
 .mon-key { color:var(--accent); }
-.mon-key:before,#mon-mix li:before { content:""; display:inline-block; width:.65em; height:.65em; border-radius:50%; background:currentColor; margin-right:.45em; }
+.mon-key:before { content:""; display:inline-block; width:.65em; height:.65em; border-radius:50%; background:currentColor; margin-right:.45em; }
 .mon-error { color:var(--danger); }
-#mon-chart,#mon-mix { position:relative; height:clamp(180px,26vh,480px); margin-top:.7em; }
-#mon-mix { display:grid; grid-template-columns:34% minmax(0,1fr); gap:5%; align-items:center; }
-.mon-ring { display:grid; place-items:center; width:100%; max-width:21vh; aspect-ratio:1; border-radius:50%; justify-self:center; }
-.mon-ring div { display:grid; align-content:center; width:76%; height:76%; border-radius:50%; text-align:center; color:var(--muted); background:var(--surface); }
-.mon-ring strong { color:var(--text); font-size:1.75em; }
-#mon-mix ul { min-width:0; grid-template-columns:minmax(0,1fr); padding:0; margin:0; display:grid; gap:.85em; }
-#mon-mix li { display:flex; align-items:center; min-width:0; }
-#mon-mix li:before { flex:none; background:var(--tone); }
-#mon-mix li span { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; color:var(--text); }
-#mon-mix li b { flex:none; margin-left:auto; padding-left:.5em; }
+#mon-chart { position:relative; height:clamp(180px,26vh,480px); margin-top:.7em; }
+#mon-quality { display:grid; align-content:space-evenly; min-height:clamp(180px,26vh,480px); margin-top:.7em; font-variant-numeric:tabular-nums; }
+.mon-stat { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:.28em .7em; align-items:baseline; padding:.35em 0; }
+.mon-stat span { color:var(--muted); }
+.mon-stat i { grid-column:1/-1; height:4px; border-radius:4px; background:linear-gradient(to right,var(--accent) var(--share),var(--line) var(--share)); }
+#monitor-view #mon-filter { height:2.25em; font-size:.94em; }
+.mon-metric small { display:block; min-height:2.7em; }
+#monitor-view .mon-tips[hidden] { display:none; }
 .mon-bottom .mon-heading { min-height:2.35em; }
 #monitor-view #mon-sort { height:2.25em; font-size:.94em; }
 .mon-table { overflow:auto; height:clamp(160px,calc(50vh - 230px),420px); margin-top:.55em; scrollbar-width:thin; }
@@ -139,7 +138,7 @@ ${MONITOR_TREND_CSS}
 export const MONITOR_JS = String.raw`
   ${MONITOR_TREND_JS}
   var monitorTools = [];
-  var monitorColors = ["var(--accent)", "#449e97", "#7591b5", "#b3aa7c", "#a4afa9"];
+  var monitorRecent = [];
   var monitorTimer, monitorRequest, monitorFilter;
   function mon(id) { return document.getElementById("mon-" + id); }
   function bindMonitor() {
@@ -171,6 +170,7 @@ export const MONITOR_JS = String.raw`
       }
     });
     mon("sort").onchange = renderToolRanking;
+    mon("filter").onchange = renderRecent;
     mon("project").onchange = mon("hours").onchange = mon("refresh").onclick = refreshMonitor;
     mon("auto").onchange = function () {
       clearTimeout(monitorTimer);
@@ -233,7 +233,7 @@ export const MONITOR_JS = String.raw`
     var ratio = (100 * sample.remainingTokens / sample.windowTokens).toFixed(1);
     var fmt = function (n) { return n == null ? "—" : n.toLocaleString(); };
     host.append(
-      element("strong", "", "最近精简组装 · 预计剩余 " + ratio + "%"),
+      element("strong", "", (Date.now() - sample.sampledAt > 120000 ? "历史采样" : "最近精简组装") + " · 预计剩余 " + ratio + "%"),
       element("span", "", "窗口 " + fmt(sample.windowTokens) + " · 已用 " + fmt(sample.usedTokens) + " · 剩余 " + fmt(sample.remainingTokens)),
       element("span", "", "上限 " + fmt(sample.originalLimit) + " → " + fmt(sample.adjustedLimit) + " · 分配 " + fmt(sample.requestedTokens) + " · 组装约 " + fmt(sample.tokens) + " Token"),
       element("small", "", (project ? project.name : sample.projectId || "全局") + " · " + source + " 采样于 " + formatDate(sample.sampledAt) +
@@ -260,65 +260,87 @@ export const MONITOR_JS = String.raw`
       card.append(element("span", "", label), element("strong", "", value), element("small", "", detail), spark);
       return card;
     }
+    var q = data.quality || {}, e = data.efficiency || {};
+    function ratio(n,d) { return d ? 100*n/d : null; }
+    function fraction(n,d) { return d ? n + " / " + d : "暂无样本"; }
     mon("metrics").replaceChildren(
-      metric("工具调用", s.calls.toLocaleString(), data.tools.length + " 种工具 · 检索 " + s.queries + " 次", b => b.calls, " 次"),
-      metric("调用成功率", rate(s.calls - s.failed, s.calls), "成功 " + (s.calls - s.failed) + " · 失败 " + s.failed, b => b.calls ? 100 * (b.calls-b.failed) / b.calls : null, "%", 100),
+      metric("调用成功率", rate(s.calls-s.failed,s.calls), s.calls.toLocaleString() + " 次调用 · 失败 " + s.failed, b => ratio(b.calls-b.failed,b.calls), "%", 100),
       metric("P95 耗时", s.p95 + " ms", "中位数 " + s.p50 + " ms", b => b.calls ? b.p95 : null, " ms"),
-      metric("重复检索率", rate(s.repeats, s.queries), "重复 " + s.repeats + " · 空结果 " + s.empty, b => b.queries ? 100 * b.repeats / b.queries : null, "%", 100),
-      metric("上下文 Token 估算", s.contexts ? s.tokens.toLocaleString() : "—", s.contexts + " 次 · 精简 " + rate(s.compact,s.contexts) + " · 截断 " + s.truncated, b => b.contexts ? b.tokens : null, " Token")
+      metric("精简首查完整率", rate(q.complete,q.first), fraction(q.complete,q.first) + (q.first ? " 次完整" : ""), b => ratio(b.complete,b.first), "%", 100),
+      metric("同结果复查率", rate(s.same || 0,s.queries), fraction(s.same || 0,s.queries) + (s.queries ? " 次检索" : ""), b => ratio(b.same || 0,b.queries), "%", 100),
+      metric("平均上下文 Token", e.tokenSamples ? Math.round(s.tokens/e.tokenSamples).toLocaleString() : "—", e.tokenSamples ? e.tokenSamples + " 次 · 合计约 " + s.tokens.toLocaleString() : "暂无用量样本", b => b.tokenSamples ? b.tokens/b.tokenSamples : null, " Token")
     );
     var peak = Math.max(...data.trend.map(function (b) { return b.calls; }));
     mon("peak").textContent = "单段峰值 " + peak + " 次";
     drawMonitorTrend(mon("chart"), data.trend);
-    var groups = monitorGroups(data.tools);
-    var ring = element("div", "mon-ring"), center = element("div"), legend = element("ul"), total = 0;
-    center.append(element("strong", "", data.tools.length), element("span", "", "工具种类"));
-    ring.append(center);
-    var stops = groups.map(function (group, i) {
-      var item = element("li"), start = total;
-      total += group.calls;
-      item.style.setProperty("--tone", monitorColors[i]);
-      item.title = group.tool + " · " + group.calls + " 次";
-      item.append(element("span", "", group.tool), element("b", "", rate(group.calls,s.calls)));
-      legend.append(item);
-      return monitorColors[i] + " " + start * 100 / s.calls + "% " + total * 100 / s.calls + "%";
-    });
-    ring.style.background = "conic-gradient(" + stops.join(",") + ")";
-    mon("mix").replaceChildren(ring, legend);
-    mon("count").textContent = "最新 " + data.recent.length + " 条";
-    mon("advice").replaceChildren(...monitorTips(s,data.quality).map(function (tip) { return element("li", "", tip); }));
+    mon("volume").textContent = s.queries + " 次检索 · 空结果 " + s.empty;
+    function stat(label,n,d,detail) {
+      var row = element("div","mon-stat");
+      row.append(element("span","",label + " · " + (detail || fraction(n,d))), element("b","",rate(n,d)));
+      if (d) {
+        var bar = element("i");
+        bar.style.setProperty("--share", Math.min(100,ratio(n,d)) + "%");
+        row.append(bar);
+      }
+      return row;
+    }
+    mon("quality").replaceChildren(
+      stat("上下文截断",e.cuts,e.cutSamples),
+      stat("截断后复查",q.rechecked,q.observedTruncated),
+      stat("预算利用率",e.budgetUsed,e.budgetTotal,e.budgetSamples ? e.budgetSamples + " 次采样" : "暂无样本"),
+      stat("同参复查",s.repeats,s.queries)
+    );
+    var tips = monitorTips(s,q,data.tools,data.diagnostics);
+    mon("advice").replaceChildren(...tips.map(function (tip) { return element("li", "", tip); }));
+    mon("tips").hidden = !tips.length;
     monitorTools = data.tools;
     renderToolRanking();
-    monitorTable("recent", ["时间", "项目", "工具", "状态", "耗时 (ms)", "返回条数", "估算 Token", "标记"], data.recent.map(function (r) {
+    monitorRecent = data.recent;
+    renderRecent();
+  }
+  function budgetName(source) {
+    return ({manual:"手动", automatic:"自动", history:"历史调整", session:"窗口调整", default:"默认"})[source];
+  }
+  function phaseName(phase) {
+    var names = {app:"初始化",open:"打开项目",session:"窗口采样",ready:"索引准备",semantic:"语义检索",
+      search:"检索",memory:"记忆",relations:"关系",history:"历史记录",pack:"组装"};
+    return (names[phase.stage] || "其他") + " " + Number(phase.ms.toFixed(1)) + " ms";
+  }
+  function renderRecent() {
+    var filter = mon("filter").value;
+    var rows = monitorRecent.filter(function (r) {
+      if (filter === "same") return r.comparison === "same";
+      if (filter === "empty") return !r.failed && r.returned === 0 && ["project_context","project_search","project_search_enhanced","project_find_files"].includes(r.tool);
+      return filter === "failed" ? r.failed : filter === "truncated" ? r.truncated : true;
+    });
+    mon("count").textContent = "最近 " + monitorRecent.length + " 条中显示 " + rows.length + " 条";
+    if (!rows.length) { mon("recent").replaceChildren(element("p","","最近记录中没有匹配的调用")); return; }
+    monitorTable("recent", ["时间", "项目", "工具", "状态", "耗时 (ms)", "返回条数", "估算 Token", "标记"], rows.map(function (r) {
       var project = projectById(r.projectId);
       var tags = [r.repeat && ({same:"重复同结果",changed:"重复有变化",unknown:"重复待确认"})[r.comparison], r.compact && "精简", r.truncated && "截断"].filter(Boolean);
+      if (r.budgetSource) tags.push(budgetName(r.budgetSource) + "预算");
+      if (r.taskLinked) tags.push("已关联任务");
       return [formatDate(r.at), project ? project.name : r.projectId || "全局", r.tool, r.failed ? "失败" : "成功", r.ms, r.returned, r.tokens, tags.join(" · ") || "—"];
     }), function (row, i) {
-      var item = data.recent[i];
+      var item = rows[i];
       if (item.projectId) row.cells[1].dataset.projectId = item.projectId;
+      if (item.phase) row.cells[4].title = "已记录阶段中最长 · " + phaseName(item.phase);
       if (item.omittedFiles != null) row.cells[7].title = "遗漏文件 " + item.omittedFiles + "、警告 " + item.omittedWarnings + "、证据 " + item.omittedEvidence + "，缩短预览 " + item.shortened;
     });
   }
-  function monitorTips(s,q) {
+  function monitorTips(s,q,tools,d) {
     var tips = [];
-    function fraction(n,d) { return (100*n/d).toFixed(1) + "%（" + n + "/" + d + "）"; }
-    if (q && q.first) tips.push("精简首查无遗漏且未缩短 " + fraction(q.complete,q.first) + "，同项目同参请求间隔超过 5 分钟视为首查。");
-    if (q && q.observedTruncated) tips.push("首查截断后 5 分钟内同参复查 " + fraction(q.rechecked,q.observedTruncated) + "，仅统计已观察满 5 分钟的首查。");
-    if (q && q.sameContexts) tips.push("同结果上下文复查 " + q.sameContexts + " 次，若全部复用，最多可省约 " + q.sameTokens.toLocaleString() + " Token。");
-    if (s.failed) tips.push("查看最近调用的失败时间和工具名，对照客户端报错定位原因。");
-    if (s.repeats) tips.push("重复检索中结果相同 " + s.same + " 次，变化 " + s.changed + " 次，未知 " + s.unknown + " 次。" +
-      (s.queries ? "同结果复查占全部检索 " + fraction(s.same,s.queries) + "。" : ""));
-    if (s.empty) tips.push("遇到空结果时，核对项目范围并尝试精确的文件名或符号。");
-    if (s.detailed) tips.push(s.detailed + " 次精简明细中，遗漏文件 " + s.omittedFiles + " 条、警告 " + s.omittedWarnings + " 条、证据 " + s.omittedEvidence + " 条，缩短预览 " + s.shortened + " 条。");
-    if (s.omittedWarnings) tips.push("部分警告未返回，请提高上下文预算后复核。");
-    else if (s.truncated) tips.push("上下文有截断，可缩小查询范围并按返回行号按需阅读。");
-    if (s.compact < s.contexts) tips.push("首次定位可尝试 project_context 的 compact 格式。");
-    if (!tips.length) tips.push(s.queries ? "当前范围未发现失败、重复检索、空结果或上下文截断。" : "尚无检索样本。调用 project_context 后可查看上下文用量。");
+    if (s.failed) tips.push("失败工具 · " + tools.filter(t=>t.failed).sort((a,b)=>b.failed-a.failed).slice(0,3).map(t=>t.tool + " × " + t.failed).join("、"));
+    if (s.omittedWarnings) tips.push("遗漏 " + s.omittedWarnings + " 条警告，请优先分仓复核。");
+    var slow = tools.filter(t=>t.calls >= 5 && t.p95 > s.p95).sort((a,b)=>b.p95-a.p95)[0];
+    if (slow) tips.push("P95 最慢（至少 5 次调用） · " + slow.tool + " " + slow.p95 + " ms，共 " + slow.calls + " 次");
+    if (d && d.slowest) tips.push(d.timedCalls + " 次分段采样中最慢 · " + d.slowest.tool + " " + d.slowest.ms + " ms，已记录阶段中最长为" + phaseName(d.slowest.phase));
+    if (d && d.omittedRules) tips.push("有 " + d.omittedRules + " 条规则未装入上下文，建议缩小检索范围并复核约束");
+    if (d && d.budgets.some(b=>b.cuts)) tips.push("按预算来源统计截断次数 / 样本数 · " + d.budgets.map(b=>budgetName(b.source) + " " + b.cuts + "/" + b.calls).join("、"));
+    if (d && d.linkedQueries) tips.push(d.linkedQueries + " 次检索关联到 " + d.linkedTasks + " 个任务，其中 " + d.contextTasks + " 个成功组装过上下文");
+    if (s.repeats) tips.push("复查结果 · 相同 " + s.same + "，变化 " + s.changed + "，未知 " + s.unknown + (q.sameContexts ? "。同结果上下文约 " + q.sameTokens.toLocaleString() + " Token" : ""));
+    if (s.detailed && (s.omittedFiles || s.omittedEvidence || s.shortened)) tips.push(s.detailed + " 次精简明细 · 未装入文件 " + s.omittedFiles + " 条、证据 " + s.omittedEvidence + " 条，缩短预览 " + s.shortened + " 条");
     return tips;
-  }
-  function monitorGroups(tools) {
-    if (tools.length <= 4) return tools;
-    return tools.slice(0,4).concat({tool:"其他", calls:tools.slice(4).reduce(function (sum,t) { return sum+t.calls; },0)});
   }
   function renderToolRanking() {
     var field = mon("sort").value;

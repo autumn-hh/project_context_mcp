@@ -1,6 +1,25 @@
 import { expect, it } from 'vitest';
+import { withTrace, type CallTrace } from '../src/monitor/trace.js';
 import { packCompact } from '../src/context/compact-context.js';
 import { estimateTokens } from '../src/context/context-service.js';
+
+it('keeps rules ahead of secondary files and reports missing constraints separately', () => {
+  const projectId = 'p';
+  const files = Array.from({length:30},(_,i)=>({projectId,path:'src/module'+i+'.ts',line:1}));
+  const evidence = Array.from({length:4},(_,i)=>({projectId,kind:'constraint',preview:'rule'+i}));
+  const g = {files,evidence,warnings:[]};
+  const r = packCompact([g],[projectId],'modify',500);
+  expect(r.evidence).toEqual(evidence);
+  expect(r.budget.omitted.files).toBeGreaterThan(0);
+  expect(r.next).toContain('callers');
+  const trace: CallTrace = {};
+  evidence.push({projectId,kind:'constraint',preview:'文'.repeat(800)});
+  const tight = withTrace(trace,()=>packCompact([g],[projectId],'modify',500));
+  expect(trace).toMatchObject({omittedRules:1,originalLimit:500,adjustedLimit:500,recovery:false});
+  expect(tight.next).toContain('review');
+  expect(tight.budget.omitted.evidence).toBe(1);
+  expect(packCompact([{files:[],warnings:[],evidence:[]}],[projectId],'debug').next).toContain('project_search');
+});
 
 function group(projectId: string) {
   const notes = Array.from({length:6}, (_,i) => ({projectId, id:String(i), kind:'decision', preview:'中文'.repeat(90)}));

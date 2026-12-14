@@ -105,6 +105,11 @@ export class ProjectWatchService {
     return [...this.entries.values()].map(publicStatus);
   }
 
+  status(projectId: string): ProjectWatchStatus | undefined {
+    const entry = this.entries.get(projectId);
+    return entry && publicStatus(entry);
+  }
+
   /** Schedule a disk reconciliation even if no filesystem event has arrived. */
   refreshSoon(projectId: string): ProjectWatchStatus {
     const entry = this.entries.get(projectId);

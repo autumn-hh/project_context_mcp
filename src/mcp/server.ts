@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { measureCall } from "../monitor/capture.js";
+import { markStage } from '../monitor/trace.js';
 import { sessionWindow } from '../context/session-window.js';
 import { WindowWatch, readRecovery } from '../context/window-watch.js';
 import { compactContext, intents } from '../context/compact-context.js';
@@ -59,49 +60,68 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
   const pendingFinds = new Map<string, Promise<ReturnType<ProjectContextApp["findFiles"]>>>();
   let writesInProgress = 0;
   const server = new McpServer({ name: "project-context-mcp", version: PACKAGE_VERSION }, {
-    instructions: "Start with storage_status and project_open once per repository connection. Reuse the project ID. " +
-      "Start with project_context format=compact. Read files at returned lines and check warnings. Never slice serialized JSON. " +
+    instructions: "Start with storage_status and project_open mode=auto once per repository connection. Reuse the project ID. " +
+      "Start with project_context format=compact without a fixed budget. Pass taskId on retrieval when known. Follow next and check warnings. Never slice serialized JSON. " +
       "Use project_find_files for missing paths and project_search for targeted excerpts. Verify Git state before releases. " +
       "Use task_query to resume existing work. Review memory candidates individually before accepting.",
   });
+  const retrievalTask = z.string().regex(/^task_[a-f0-9]{32}$/).optional()
+    .describe('Optional current task for local metrics only. Does not change search results.');
   const windows = new WindowWatch();
   const register: McpServer["registerTool"] = (name, config, handler) => {
-    const measured = (...args: unknown[]) => measureCall(name, args[0], async () => {
-      if (config.annotations?.readOnlyHint) return Reflect.apply(handler, undefined, args);
-      // A write may change the index independently of the file watcher.
-      pendingFinds.clear();
-      writesInProgress++;
-      try {
-        const response = await Reflect.apply(handler, undefined, args);
-        if (server.server.getClientVersion()?.name === 'codex-mcp-client' &&
-            /^task_(start|checkpoint|reopen|complete|cancel)$/.test(name) && !response.isError &&
-            isRecord(args[0]) && typeof args[0].projectId === 'string') {
-          const projectId = args[0].projectId;
-          const task = response.structuredContent?.result;
-          const meta = isRecord(args[1]) ? args[1]._meta : undefined;
-          if (isRecord(task) && typeof task.id === 'string' && isRecord(task.checkpoint)) {
-            if (task.status !== 'in_progress' || !['executing','acceptance'].includes(String(task.checkpoint.stage))) {
-              windows.unbind(projectId,task.id);
-            } else if (isRecord(meta)) {
-              try {
-                windows.bind(meta.threadId,projectId,task.id,(await loadGlobalConfig()).storageRoot,
-                  typeof task.updatedAt === 'string' ? task.updatedAt : undefined);
-              } catch { /* An optional watch cannot invalidate a committed task write. */ }
+    const measured = (...args: unknown[]) => {
+      let input = args[0];
+      const metadata = isRecord(args[1]) ? args[1]._meta : undefined;
+      if (server.server.getClientVersion()?.name === 'codex-mcp-client' && isRecord(metadata)
+          && isRecord(input) && !input.taskId && typeof input.projectId === 'string'
+          && ['project_context','project_search','project_search_enhanced','project_find_files'].includes(name)) {
+        const taskId = windows.taskFor(metadata.threadId,input.projectId);
+        if (taskId) input = {...input,taskId};
+      }
+      return measureCall(name, input, async () => {
+        if (config.annotations?.readOnlyHint) return Reflect.apply(handler, undefined, args);
+        // A write may change the index independently of the file watcher.
+        pendingFinds.clear();
+        writesInProgress++;
+        try {
+          const response = await Reflect.apply(handler, undefined, args);
+          if (server.server.getClientVersion()?.name === 'codex-mcp-client' &&
+              /^task_(start|checkpoint|reopen|complete|cancel)$/.test(name) && !response.isError &&
+              isRecord(args[0]) && typeof args[0].projectId === 'string') {
+            const projectId = args[0].projectId;
+            const task = response.structuredContent?.result;
+            const meta = isRecord(args[1]) ? args[1]._meta : undefined;
+            if (isRecord(task) && typeof task.id === 'string' && isRecord(task.checkpoint)) {
+              if (task.status !== 'in_progress' || !['executing','acceptance'].includes(String(task.checkpoint.stage))) {
+                windows.unbind(projectId,task.id);
+              } else if (isRecord(meta)) {
+                try {
+                  windows.bind(meta.threadId,projectId,task.id,(await loadGlobalConfig()).storageRoot,
+                    typeof task.updatedAt === 'string' ? task.updatedAt : undefined);
+                } catch { /* An optional watch cannot invalidate a committed task write. */ }
+              }
             }
           }
+          return response;
         }
-        return response;
-      }
-      finally { writesInProgress--; }
-    });
+        finally { writesInProgress--; }
+      });
+    };
     const tool = server.registerTool(name, config, measured as typeof handler);
     if (development && !developmentTools.has(name)) tool.remove();
     return tool;
   };
   register("project_search_enhanced", {
     description:"Hybrid search of active memories and optionally indexed code with a configured embedding plugin. Code requires a local plugin. Remote memory plugins may receive the query. Falls back to lexical search.",outputSchema,
-    inputSchema:{projectId:z.string(),query:z.string().max(8000),limit:z.number().int().min(1).max(100).default(20)},
-  },({projectId,query,limit})=>withApp(async app=>{await app.ensureProjectReady(projectId);return searchWithEmbeddings(app,projectId,query,limit);}));
+    inputSchema:{projectId:z.string(),taskId:retrievalTask,query:z.string().max(8000),limit:z.number().int().min(1).max(100).default(20)},
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  },({projectId,query,limit})=>withApp(async app=>{
+    await app.ensureProjectReady(projectId);
+    markStage('ready');
+    const result = await searchWithEmbeddings(app,projectId,query,limit);
+    markStage('search');
+    return result;
+  }));
   register("project_definition", {
     description:"Use a CLI-configured trusted local LSP server to find definitions within indexed project files. Coordinates are zero-based UTF-16.",outputSchema,
     inputSchema:{projectId:z.string(),path:z.string().min(1).max(2000),line:z.number().int().min(0),character:z.number().int().min(0)},
@@ -133,6 +153,7 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     annotations: { idempotentHint: true },
   }, ({ root, mode }, extra) => withApp(async (app) => {
     const project = await app.openProject(root);
+    markStage('open');
     try {
       const preparation = await app.prepareProject(project.id, mode, {
         signal: extra.signal,
@@ -147,6 +168,7 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
           }),
         } : {}),
       });
+      markStage('ready');
       return { ...project, ...preparation, ...inboxHint(app, project.id) };
     } catch (error) {
       // An outdated process keeps serving reads from the existing index; only indexing pauses.
@@ -315,19 +337,31 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     outputSchema,
     inputSchema: {
       projectId: z.string().min(1),
+      taskId: retrievalTask,
       query: z.string().trim().min(1).max(2048),
       limit: z.number().int().min(1).max(100).default(15),
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId, query, limit }) => withApp(async (app) => {
     const watch = await app.ensureProjectReady(projectId);
-    const find = async () => app.findFiles(projectId, query, limit, await semanticCodeHits(app, projectId, query));
+    markStage('ready');
+    const find = async () => {
+      const semantic = await semanticCodeHits(app, projectId, query);
+      markStage('semantic');
+      const files = app.findFiles(projectId, query, limit, semantic);
+      markStage('search');
+      return files;
+    };
     if (writesInProgress || !watch || watch.lastError || watch.pending || watch.indexing) return find();
     // Every caller flushes pending changes first. Share only overlapping reads of the same generation.
     const key = JSON.stringify([app.storageRoot, projectId, query, limit, watch.rootPath,
       watch.startedAt, watch.lastEventAt, watch.lastIndexAt]);
     const pending = pendingFinds.get(key);
-    if (pending) return pending;
+    if (pending) {
+      const shared = await pending;
+      markStage('search');
+      return shared;
+    }
     const run = find();
     pendingFinds.set(key, run);
     try { return await run; }
@@ -338,6 +372,7 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     description: "Find excerpts, symbols and active memories by keyword. Multiple hits per file are possible. Use project_context for task-scoped memory selection.",
     outputSchema,
     inputSchema: {
+      taskId: retrievalTask,
       projectId: z.string().min(1),
       query: z.string().min(1),
       limit: z.number().int().min(1).max(100).default(20),
@@ -345,15 +380,19 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId, query, limit }) => withApp(async (app) => {
     await app.ensureProjectReady(projectId);
-    return app.search(projectId, query, limit);
+    markStage('ready');
+    const hits = app.search(projectId, query, limit);
+    markStage('search');
+    return hits;
   }));
 
   register("project_context", {
-    description: "Start with format=compact for ranked paths, lines, warnings and scoped evidence. Check budget.omitted and shortened. A relation may include also pairs [target,line] for the same source, caller and type. Optional relatedProjectIds and intent select compact mode. Default full preserves the original schema.",
+    description: "Start with format=compact and omit budgetTokens for adaptive limits. Read ranked files at returned lines, check warnings, budget.omitted and shortened. Follow next only when needed. Relation also pairs [target,line] share source, caller and type. relatedProjectIds and explicit intent select compact. Default full preserves the original schema.",
     outputSchema,
     inputSchema: {
       projectId: z.string().min(1),
       task: z.string().min(1),
+      taskId: retrievalTask,
       format: z.enum(['compact','full']).optional(),
       relatedProjectIds: z.array(z.string().min(1)).max(3).default([]),
       intent: z.enum(intents).default('auto'),
@@ -369,10 +408,16 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
         ? await sessionWindow(meta) : undefined;
       const bookmark = codex && budgetTokens === undefined && (intent === 'resume' || intent === 'auto')
         ? await readRecovery(app.storageRoot,projectId,meta?.threadId) : undefined;
+      markStage('session');
       return compactContext(app, [projectId,...relatedProjectIds], task, budgetTokens, intent, recent, usage, bookmark?.taskId);
     }
     await app.ensureProjectReady(projectId);
-    return app.context(projectId, task, budgetTokens, await semanticCodeHits(app, projectId, task));
+    markStage('ready');
+    const semantic = await semanticCodeHits(app, projectId, task);
+    markStage('semantic');
+    const context = app.context(projectId, task, budgetTokens, semantic);
+    markStage('pack');
+    return context;
   }));
 
   register("memory_graph", {
@@ -830,6 +875,7 @@ async function withApp(callback: (app: ProjectContextApp) => unknown | Promise<u
   let app: ProjectContextApp | undefined;
   try {
     app = await ProjectContextApp.create();
+    markStage('app');
     return response(await callback(app));
   } catch (error) {
     return errorResponse(error);

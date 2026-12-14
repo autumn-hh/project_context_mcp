@@ -31,6 +31,8 @@
 
 建议使用 `project_context` 的 `format="compact"`。先看文件、行号和警告，再按需读取证据。前后端联查可通过 `relatedProjectIds` 显式选择最多三个关联项目。省略格式和扩展参数时保留原有完整结构。
 
+工作台的调用监测可查看检索阶段耗时、按预算来源统计的截断和任务关联情况。日常检索建议使用 `project_context` 的 compact 格式并省略固定预算，按返回建议补查。任务关联与采样范围见[工具指南](docs/mcp-tool-guide.md)。
+
 重复打开项目可用 `project_open` 的 `auto` 模式。大仓库有可靠基线时可用 `fast` 后台刷新，首次托管检索会等待同步。任务列表的 `activity` 可帮助判断排队和投递进度。详见[工具指南](docs/mcp-tool-guide.md)、[刷新策略](docs/index-readiness.md)和[异常路径与耗时](docs/index-validity.md)。
 
 ## 索引升级与空间回收

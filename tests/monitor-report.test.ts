@@ -12,6 +12,23 @@ function call(at: number, fields: Partial<CallEvent> = {}): CallEvent {
 }
 
 describe("monitorReport", () => {
+  it("groups observed budgets and linked tasks without exposing hashes or treating legacy calls as timed", () => {
+    const taskHash = "c".repeat(64);
+    const trace = { taskHash, budgetSource: "manual" as const, requestedTokens: 600, stages: { ready: 12.5, pack: 45 } };
+    const ctx = { tool: "project_context", truncated: true, tokens: 500, trace, ms: 60 };
+    const report = monitorReport([
+      call(start - 1, { ...ctx, ms: 700 }), call(start, ctx), call(start + 1, { ...ctx, truncated: false }),
+      call(start + 2, { ...ctx, failed: true, trace: { taskHash: "d".repeat(64) } }),
+      call(start + 3, { trace: { taskHash } }), call(now, { tool: "project_context", ms: 800, truncated: true }),
+    ], 1, now, true);
+    expect(report.diagnostics).toEqual({ omittedRules: 0, timedCalls: 2, linkedQueries: 4, linkedTasks: 2, contextTasks: 1,
+      slowest: { tool: "project_context", ms: 60, phase: { stage: "pack", ms: 45 } },
+      budgets: [{ source: "manual", calls: 2, cuts: 1 }] });
+    expect(report.efficiency).toMatchObject({ budgetTotal: 1200, budgetUsed: 1000, cuts: 2 });
+    expect(report.recent[0]).toMatchObject({ phase: null, budgetSource: null });
+    expect(report.recent.at(-1)).toMatchObject({ taskLinked: true, budgetSource: "manual" });
+    expect(JSON.stringify(report)).not.toContain(taskHash);
+  });
   it('uses fresh compact requests and full follow-up windows, isolating projects and counting one retry', () => {
     const ctx = {tool:'project_context',compact:true,truncated:true,shortened:0,tokens:500,resultDigest:'abc'};
     const rows = [call(start,ctx),call(start+1,{...ctx,projectId:'b',truncated:false}),
@@ -31,7 +48,8 @@ describe("monitorReport", () => {
     expect(report.summary).toMatchObject({ calls: 6, queries: 6, repeats: 2, failed: 1 });
     expect(report.recent.map(row => row.repeat)).toEqual([false, false, true, false, false, true]);
     expect(report.trend).toHaveLength(24);
-    expect(report.trend[0]).toEqual({ at: start, calls: 3, failed: 0, repeats: 1, p95: 10, queries: 3, contexts: 0, tokens: 0 });
+    expect(report.trend[0]).toEqual({ at: start, calls: 3, failed: 0, repeats: 1, p95: 10, queries: 3, contexts: 0, tokens: 0,
+      first: 0, complete: 0, tokenSamples: 0, same: 0 });
     expect(report.trend.at(-1)).toMatchObject({ calls: 1, failed: 1 });
     expect(JSON.stringify(report)).not.toMatch(/fingerprint|private-digest/);
   });
@@ -62,6 +80,24 @@ describe("monitorReport", () => {
     expect(JSON.stringify(report)).not.toMatch(/secret-|resultDigest/);
   });
 
+  it('weights matched budgets and keeps missing values separate from observed zeroes', () => {
+    const sample = {source:'client' as const, sampledAt:now, windowTokens:5000, usedTokens:1000,
+      remainingTokens:4000, originalLimit:3000, adjustedLimit:3000, requestedTokens:1000};
+    const ctx = {tool:'project_context',compact:true,shortened:0,truncated:false,tokens:500,resultDigest:'same',sample};
+    const report = monitorReport([
+      call(start-1,ctx),call(start,ctx),call(start+1,{...ctx,failed:true}),call(start+2,{...ctx,tool:'project_search'}),
+      call(start+3,{...ctx,tokens:null,truncated:null}),
+      call(now-3,{...ctx,tokens:0,truncated:true,sample:{...sample,requestedTokens:2000}}),
+      call(now-2,{tool:'project_context',tokens:200}),
+      call(now-1,{...ctx,tokens:-1,projectId:'b'}),
+      call(now,{...ctx,tokens:100,sample:{...sample,requestedTokens:0},projectId:'c',shortened:1}),
+    ],1,now,true);
+    expect(report.efficiency).toEqual({tokenSamples:4,budgetSamples:2,budgetUsed:500,budgetTotal:3000,cutSamples:4,cuts:1});
+    expect(report.summary.tokens).toBe(800);
+    expect(report.trend[0]).toMatchObject({first:0,complete:0,same:1,tokenSamples:1,tokens:500});
+    expect(report.trend.at(-1)).toMatchObject({first:3,complete:1,same:0,tokenSamples:3,tokens:300});
+  });
+
   it("bounds recent activity without discarding percentile samples", () => {
     const report = monitorReport(Array.from({ length: 100 }, (_, i) => call(start + i, { ms: 100 - i })), 168, now, true);
     expect(report.recent).toHaveLength(50);
@@ -76,6 +112,8 @@ describe("monitorReport", () => {
     expect(Object.values(report.summary).every(value => value === 0)).toBe(true);
     expect(report.tools).toEqual([]);
     expect(report.recent).toEqual([]);
-    expect(report.trend[0]).toEqual({ at: start, calls: 0, failed: 0, repeats: 0, p95: 0, queries: 0, contexts: 0, tokens: 0 });
+    expect(Object.values(report.efficiency).every(value => value === 0)).toBe(true);
+    expect(report.trend[0]).toEqual({ at: start, calls: 0, failed: 0, repeats: 0, p95: 0, queries: 0, contexts: 0, tokens: 0,
+      first: 0, complete: 0, tokenSamples: 0, same: 0 });
   });
 });

@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { measureCall } from "../src/monitor/capture.js";
+import { markStage } from "../src/monitor/trace.js";
 import { historyBoost } from '../src/monitor/history.js';
 import { monitorReport } from "../src/monitor/report.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -17,6 +18,68 @@ function event(at: number): CallEvent {
     fingerprint: "digest", compact: true, tokens: 80, truncated: false, returned: 1,
     resultDigest: null, omittedFiles: null, omittedWarnings: null, omittedEvidence: null, shortened: null };
 }
+
+it("isolates concurrent stages and hashes task links separately from query fingerprints", async () => {
+  vi.stubEnv("PROJECT_CONTEXT_HOME", root);
+  vi.stubEnv("PROJECT_CONTEXT_MONITOR", "1");
+  const input = {projectId: "prj_" + "a".repeat(32), taskId: "task_" + "b".repeat(32), query: "private-query"};
+  const tool = "project_search";
+  try {
+    const first = measureCall(tool, input, async () => {
+      markStage("app");
+      await Promise.resolve();
+      markStage("search");
+      return {structuredContent: {result: []}};
+    });
+    const second = measureCall(tool, {...input, taskId: "task_" + "c".repeat(32)}, () => {
+      markStage("ready");
+      throw new Error("private-error");
+    });
+    await expect(second).rejects.toThrow("private-error");
+    await first;
+    await measureCall(tool, input, () => ({}));
+    vi.stubEnv("PROJECT_CONTEXT_MONITOR", "0");
+    await measureCall(tool, input, () => markStage("pack"));
+    const rows = readCalls(root, 0);
+    expect(rows).toHaveLength(3);
+    const failed = rows.find(r => r.failed)!;
+    const ok = rows.find(r => r.resultDigest)!;
+    expect(failed.trace?.stages).toEqual({ready: expect.any(Number)});
+    expect(ok.trace?.stages).toEqual({app: expect.any(Number), search: expect.any(Number)});
+    expect(ok.trace?.taskHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(failed.trace?.taskHash).not.toBe(ok.trace?.taskHash);
+    expect(rows.at(-1)?.trace).toEqual({taskHash: ok.trace?.taskHash});
+    expect(new Set(rows.map(r => r.fingerprint)).size).toBe(1);
+    expect(JSON.stringify(rows)).not.toMatch(/private-|task_/);
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it("records manual, automatic, history and default budgets even without a session sample", async () => {
+  vi.stubEnv("PROJECT_CONTEXT_HOME", root);
+  vi.stubEnv("PROJECT_CONTEXT_MONITOR", "1");
+  try {
+    for (const source of ["manual", "automatic", "history", "default"]) {
+      const args = source === "manual" ? {budgetTokens: 1200} : {};
+      const budget = {requestedTokens: 1200, automatic: source === "automatic" || source === "history",
+        historyBoost: source === "history" ? 500 : 0};
+      await measureCall("project_context", args, () => ({structuredContent: {result: {files: [], budget}}}));
+      expect(readCalls(root, 0).at(-1)?.trace).toEqual({budgetSource: source, requestedTokens: 1200});
+    }
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it("whitelists stored trace fields and tolerates corrupt traces", () => {
+  const trace = {stages: {search: 3}, threadId: "private-id"};
+  recordCall(root, {...event(Date.now()), trace});
+  const db = new Database(join(root, "mcp-calls.sqlite"));
+  try {
+    expect(JSON.parse(db.prepare("SELECT traceJson FROM calls").pluck().get() as string)).toEqual({stages: {search: 3}});
+    for (const value of ["{", JSON.stringify({stages: {secret: 1}}), JSON.stringify({taskHash: "private"})]) {
+      db.prepare("UPDATE calls SET traceJson = ?").run(value);
+      expect(readCalls(root, 0)[0]?.trace).toBeUndefined();
+    }
+  } finally { db.close(); }
+});
 
 it('boosts only repeated omissions on different automatic requests with sufficient headroom',async()=>{
   vi.stubEnv('PROJECT_CONTEXT_HOME',root);
@@ -83,6 +146,7 @@ it("retains only whitelisted session counters and never reuses a previous compac
       files: [], budget: {session, requestedTokens:1000, usedTokens:700},
     }}}));
     await capture({...sample, threadId:"private-id"});
+    expect(readCalls(root, 0)[0]?.trace).toEqual({budgetSource:"session", requestedTokens:1000});
     const report = () => monitorReport(readCalls(root, 0), 1, Date.now(), true);
     expect(report().session).toMatchObject({...sample, requestedTokens:1000, tokens:700});
     const db = new Database(join(root, "mcp-calls.sqlite"));

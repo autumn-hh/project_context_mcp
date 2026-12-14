@@ -26,6 +26,16 @@ afterEach(() => {
   rmSync(root,{recursive:true,force:true});
 });
 
+it('links only an active task on the same thread and project', () => {
+  watch = new WindowWatch(async () => undefined);
+  watch.bind(a,'p',task,root);
+  expect(watch.taskFor(a,'p')).toBe(task);
+  expect(watch.taskFor(b,'p')).toBeUndefined();
+  expect(watch.taskFor(a,'other')).toBeUndefined();
+  watch.unbind('p',task);
+  expect(watch.taskFor(a,'p')).toBeUndefined();
+});
+
 it('prepares on pressure, saves once, survives restart and expires',async () => {
   let used = 92000;
   watch = new WindowWatch(async () => usage(used));
