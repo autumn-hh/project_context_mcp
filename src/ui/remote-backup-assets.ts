@@ -26,9 +26,16 @@ export const REMOTE_BACKUP_HTML = String.raw`
 
 export const TEAM_WORKSPACE_HTML = String.raw`
 <section id="team-view" class="remote-backup-panel" hidden aria-labelledby="team-title">
-  <header><div><span class="panel-label">SHARED KNOWLEDGE</span><h2 id="team-title">团队知识中心</h2></div><button id="team-review-refresh" class="secondary-button" type="button">刷新共享内容</button></header>
-  <p class="maintenance-note">共同记忆、计划与项目规则在这里协作；任务流水线、项目画像和个人规则继续使用本机数据。</p>
-  <section class="maintenance-card remote-sync-card" aria-labelledby="connection-title"><h3 id="connection-title">团队知识连接</h3>
+  <h1 id="team-title" class="sr-only">团队知识中心</h1>
+  <header>
+    <div class="field"><label for="team-review-share">共享项目</label><select id="team-review-share"></select></div>
+    <div class="remote-sync-actions">
+      <button id="connection-open" type="button" class="secondary-button" aria-haspopup="dialog" aria-controls="connection-dialog">连接设置</button>
+      <button id="team-review-refresh" class="secondary-button" type="button">刷新共享内容</button>
+    </div>
+  </header>
+  <dialog id="connection-dialog" aria-labelledby="connection-title">
+  <header><h3 id="connection-title">团队知识连接</h3><button id="connection-close" type="button" class="secondary-button">关闭</button></header>
   <p class="maintenance-note">团队记忆、计划和规则可统一保存在服务器，多人直接读写同一份数据。代码、索引与个人规则仍在各自本机；无需推送或拉取团队知识。</p>
   <fieldset class="connection-mode-fields">
     <legend class="sr-only">连接方式</legend>
@@ -40,10 +47,8 @@ export const TEAM_WORKSPACE_HTML = String.raw`
   <p id="connection-status" class="maintenance-note" role="status">正在读取连接配置…</p>
   <div class="remote-sync-actions"><button id="connection-save" class="primary-button" type="button">保存连接方式</button><button id="connection-refresh" class="secondary-button" type="button">刷新状态</button></div>
   <p class="maintenance-note">令牌本身不进网页、也不写配置文件。远程模式启动服务前请在环境里设置对应变量；公网请用 https，局域网可用 http。</p>
-</section>
-
+</dialog>
   <p id="team-data-source" class="maintenance-note"></p>
-  <div class="field"><label for="team-review-share">共享项目</label><select id="team-review-share"></select></div>
   <p id="team-review-status" role="status" aria-live="polite" class="maintenance-note"></p>
   <section class="team-section"><h3>共享记忆</h3><form id="team-memory-search" class="team-toolbar"><div class="field"><label for="team-memory-query">搜索记忆</label><input id="team-memory-query" maxlength="500" type="search"></div><button class="secondary-button" type="submit">搜索</button><button id="team-new-memory" class="primary-button" type="button" hidden>提议记忆</button></form><div id="team-knowledge-items" class="team-list"></div></section>
   <section class="team-section"><h3>共享计划</h3><div class="team-toolbar"><div class="field"><label for="team-tasks-status">计划状态</label><select id="team-tasks-status"><option value="in_progress">进行中</option><option value="completed">已完成</option><option value="cancelled">已取消</option></select></div><button id="team-new-task" class="primary-button" type="button" hidden>创建计划</button></div><div id="team-tasks-items" class="team-list"></div><div class="team-page"><button id="team-tasks-prev" class="secondary-button" type="button" disabled>上一页计划</button><span id="team-tasks-page"></span><button id="team-tasks-next" class="secondary-button" type="button" disabled>下一页计划</button></div></section>
@@ -80,7 +85,7 @@ export const REMOTE_BACKUP_CSS = String.raw`
 
 export const REMOTE_BACKUP_JS = String.raw`
   var remoteSequence = 0, remoteBusy = false, remoteTargets = [], remoteSyncConfigured = false, teamShares = [];
-  var teamMemorySequence = 0, teamSequence = 0, teamConnectionId = "", teamConnectionSaving = false;
+  var teamMemorySequence = 0, teamSequence = 0, teamConnectionId = "", teamConnectionMode = "", teamConnectionSaving = false;
   function resetTeamView() {
     teamSequence++; teamMemorySequence++; teamShares = []; clearTeamCollections();
     ["team-review-share", "team-review-items", "team-knowledge-items"].forEach(function(id) { remoteElement(id).replaceChildren(); });
@@ -117,6 +122,7 @@ export const REMOTE_BACKUP_JS = String.raw`
   function fillConnectionForm(status) {
     if (teamConnectionId !== status.connectionId) resetTeamView();
     teamConnectionId = status.connectionId;
+    teamConnectionMode = status.mode;
     remoteElement("knowledge-location").textContent = status.mode === "remote-team" ? "代码：本机 · 团队：远程" : "代码与团队：本机";
     remoteElement("team-data-source").textContent = status.mode === "remote-team" ? "共享数据来自远程 MCP：" + status.remoteTeamUrl : "共享数据来自本机团队服务。";
     remoteElement("connection-mode-local").checked = status.mode === "local";
@@ -131,7 +137,7 @@ export const REMOTE_BACKUP_JS = String.raw`
     try {
       fillConnectionForm(await fetchJson("/api/connection"));
     } catch (error) {
-      remoteElement("connection-status").textContent = error.message || "读取连接配置失败";
+      remoteElement("team-data-source").textContent = remoteElement("connection-status").textContent = error.message || "读取连接配置失败";
     }
   }
   async function saveConnectionStatus() {
@@ -142,6 +148,7 @@ export const REMOTE_BACKUP_JS = String.raw`
     if (mode === "remote-team") body.remoteTeamUrl = remoteElement("connection-url").value.trim();
     try {
       fillConnectionForm(await fetchJson("/api/connection", { method: "PUT", body: body }));
+      remoteElement("connection-dialog").close();
       teamConnectionSaving = false; await loadTeamShares();
       toast(mode === "local" ? "已切回本机数据库" : "已保存远程 MCP 连接");
     } catch (error) {
@@ -150,6 +157,9 @@ export const REMOTE_BACKUP_JS = String.raw`
   }
 
   function bindRemoteBackupEvents() {
+    var connectionDialog = remoteElement("connection-dialog");
+    remoteElement("connection-open").addEventListener("click", function () { connectionDialog.showModal(); });
+    remoteElement("connection-close").addEventListener("click", function () { connectionDialog.close(); });
     remoteElement("connection-mode-local").addEventListener("change", function(){ remoteElement("connection-url").disabled = true; });
     remoteElement("connection-mode-remote").addEventListener("change", function(){ remoteElement("connection-url").disabled = false; });
     remoteElement("connection-save").addEventListener("click", saveConnectionStatus);
@@ -259,6 +269,7 @@ export const REMOTE_BACKUP_JS = String.raw`
   async function loadTeamShares() {
     if (teamConnectionSaving) return;
     var previousShare = remoteElement("team-review-share").value; resetTeamView();
+    remoteElement("team-review-status").textContent = "正在读取共享项目…";
     var sequence = teamSequence, connectionId = teamConnectionId;
     try {
       var shares = await fetchJson(teamUrl("/api/team", connectionId));
@@ -268,7 +279,9 @@ export const REMOTE_BACKUP_JS = String.raw`
       shares.forEach(function(share) { addOption(select, share.shareId, share.name + " · " + share.workspaceId); });
       if (shares.some(function(s){return s.shareId === previousShare;})) select.value = previousShare;
       await loadTeamReview();
-    } catch(error) { if (sequence === teamSequence) remoteElement("team-review-status").textContent = error.message; }
+    } catch(error) { if (sequence === teamSequence) remoteElement("team-review-status").textContent =
+      error.code !== "TEAM_UI_NOT_CONFIGURED" ? error.message :
+      teamConnectionMode === "local" ? "本机团队服务缺少令牌。请配置 PROJECT_CONTEXT_TEAM_UI_TOKEN 后重启工作台。" : "远程团队服务缺少令牌配置。请打开「连接设置」核对环境变量名，配置后重启工作台。"; }
   }
   async function loadTeamReview() {
     if (teamConnectionSaving) return;

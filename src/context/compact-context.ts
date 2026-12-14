@@ -32,7 +32,7 @@ function rankReleaseFiles(files: ReturnType<typeof collectProjectContext>['files
   files.sort((a,b) => scores.get(b.path)! - scores.get(a.path)!);
 }
 type Item = { projectId: string; [key: string]: unknown };
-type Group = Record<'files'|'warnings'|'evidence', Item[]>;
+type Group = Record<'files'|'warnings'|'evidence', Item[]> & { notes?: Set<Item> };
 
 function completedEvidence(db: SqliteDatabase, projectId: string, task: string, terms: string[], intent: string) {
   if (intent !== 'resume' && intent !== 'release') return [];
@@ -86,6 +86,7 @@ export async function compactContext(app: ProjectContextApp, ids: string[], task
       const notes = [...c.decisions,...c.lessons,...c.relevant.filter(h => h.kind === 'memory')]
         .map(m => ({projectId, kind:'type' in m ? m.type : m.memoryType, id:m.id, preview:preview(m.content)}));
       groups.push({
+        notes: new Set(notes),
         files: files.map(f => ({projectId, path:f.path, line:f.hits[0]?.startLine ?? null})),
         warnings: c.warnings.map(message => ({projectId,message:preview(message)})),
         evidence: [...rules.slice(0,2), ...history, ...rules.slice(2),
@@ -98,33 +99,82 @@ export async function compactContext(app: ProjectContextApp, ids: string[], task
   recent.delete(key);
   recent.set(key,calls);
   if (recent.size > 128) recent.delete(recent.keys().next().value!);
-  const budget = {requestedTokens, usedTokens:requestedTokens, truncated:false};
-  const metrics = {calls, elapsedMs:0, candidates:groups.reduce((n,g) => n+g.files.length+g.warnings.length+g.evidence.length,0), returned:0};
-  const result = {files:[] as Item[], warningCount:groups.reduce((n,g)=>n+g.warnings.length,0),
-    warnings:[] as Item[], intent, projects:projects.map(p=>p.id),
-    next:'project_find_files', evidence:[] as Item[], budget, metrics};
-  const size = () => estimateTokens(JSON.stringify(result));
-  let remaining = requestedTokens - size() - 24;
-  // Round-robin across repositories before spending the budget on lower ranked hits.
-  function include(field: keyof Group, from = 0, end = Math.max(...groups.map(g=>g[field].length))) {
-    for (let i=from;i<end;i++) for (const group of groups) {
-      const item = group[field][i];
-      if (!item) continue;
-      const cost = estimateTokens(JSON.stringify(item) + ',');
-      if (cost > remaining) { budget.truncated = true; continue; }
-      remaining -= cost;
-      result[field].push(item);
+  return packCompact(groups, projects.map(p=>p.id), intent, requestedTokens, calls, start);
+}
+
+// Keep the first edge in its original shape. Additional [target, line] pairs
+// inherit only projectId, source, from and type from that edge.
+export function packCompact(groups: Group[], projects: string[], intent: string, requestedTokens: number,
+  calls = 1, start = performance.now()) {
+  type Field = 'files'|'warnings'|'evidence';
+  const count = (field: Field) => groups.reduce((n,g) => n + g[field].length, 0);
+  const candidates = count('files') + count('warnings') + count('evidence');
+  const next = intent === 'release' ? 'Read files and verify Git revision, backup and rollback' : 'Read listed files at indicated lines';
+  function pack(groupEdges: boolean, limit: number) {
+    const omitted = {files:count('files'), warnings:count('warnings'), evidence:count('evidence')};
+    const budget = {requestedTokens, usedTokens:requestedTokens, truncated:false, omitted, shortened:0};
+    const metrics = {calls, elapsedMs:0, candidates, returned:0};
+    const result = {files:[] as Item[], warningCount:omitted.warnings, warnings:[] as Item[],
+      intent, projects, next, evidence:[] as Item[], budget, metrics};
+
+    // The omitted counters only decrease. Reserve digits for elapsed, returned and shortened.
+    let remaining = requestedTokens - estimateTokens(JSON.stringify(result)) - 6;
+    const edges = new Map<string, Item>();
+    function add(field: Field, item: Item, note: boolean) {
+      const key = groupEdges && item.kind === 'relation'
+        ? JSON.stringify([item.projectId,item.source,item.from,item.type]) : undefined;
+      const first = key && edges.get(key);
+      if (first) {
+        const pair = [item.to,item.line];
+        const also = first.also as unknown[][] | undefined;
+        const cost = estimateTokens(also ? ',' + JSON.stringify(pair) : ',"also":[' + JSON.stringify(pair) + ']');
+        if (cost > remaining) return;
+        if (also) also.push(pair);
+        else first.also = [pair];
+        remaining -= cost;
+      } else {
+        let entry = item;
+        // Keep warning text, rules and task history intact. Shorten lower priority
+        // memory excerpts only when fitting the full previews failed.
+        if (note && typeof item.preview === 'string' && item.kind !== 'constraint' && item.kind !== 'preference'
+            && item.preview.length > limit) {
+          entry = {...item, preview:Array.from(item.preview).slice(0,limit-1).join('') + '…'};
+        }
+        const cost = estimateTokens(JSON.stringify(entry) + ',');
+        if (cost > remaining) return;
+        if (entry !== item) budget.shortened++;
+        if (key) { entry = {...entry}; edges.set(key,entry); }
+        result[field].push(entry);
+        remaining -= cost;
+      }
+      omitted[field]--;
       metrics.returned++;
     }
+    function include(field: Field, from = 0, end = Math.max(...groups.map(g=>g[field].length))) {
+      for (let i=from;i<end;i++) for (const group of groups) {
+        const item = group[field][i];
+        if (item) add(field,item,group.notes?.has(item) ?? false);
+      }
+    }
+    include('files',0,1);
+    include('warnings');
+    include('evidence',0,3);
+    include('files',1);
+    include('evidence',3);
+    if (!result.files.length) result.next = 'project_find_files';
+    budget.truncated = metrics.returned < candidates;
+
+    return result;
   }
-  include('files',0,1);
-  include('warnings');
-  include('evidence',0,3);
-  include('files',1);
-  include('evidence',3);
-  if (result.files.length) result.next = intent === 'release' ? 'Read files and verify Git revision, backup and rollback' : 'Read listed files at indicated lines';
-  metrics.elapsedMs = Math.round(performance.now()-start);
-  // Include the size of the counter itself.
-  while (budget.usedTokens !== size()) budget.usedTokens = size();
-  return result;
+  let best = pack(false,180);
+  for (const limit of [180,100,64,40]) {
+    if (!best.budget.truncated) break;
+    const attempt = pack(true,limit);
+    if (attempt.files.length >= best.files.length && attempt.warnings.length >= best.warnings.length
+        && attempt.metrics.returned > best.metrics.returned) best = attempt;
+  }
+  best.metrics.elapsedMs = Math.round(performance.now()-start);
+  const size = () => estimateTokens(JSON.stringify(best));
+  while (best.budget.usedTokens !== size()) best.budget.usedTokens = size();
+  return best;
 }

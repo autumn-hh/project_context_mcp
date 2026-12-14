@@ -159,8 +159,9 @@ program.command("ui")
   .description("Open the localhost rule manager and context preview")
   .option("--port <number>", "localhost port; 0 chooses an available port", numberOption, 0)
   .option("--no-open", "do not open the system browser")
-  .action(async (options: { port: number; open: boolean }) => {
-    const ui = await startUiServer({ port: options.port, openBrowser: options.open });
+  .option("--monitor", "open the MCP monitoring dashboard")
+  .action(async (options: { port: number; open: boolean; monitor?: boolean }) => {
+    const ui = await startUiServer({ port: options.port, openBrowser: options.open, monitor: !!options.monitor });
     void reportStoppedServers();
     print({
       url: ui.url,

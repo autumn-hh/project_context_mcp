@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { measureCall } from "../monitor/capture.js";
 import { compactContext, intents } from '../context/compact-context.js';
 import { withTaskActivity } from '../tasks/task-activity.js';
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -53,6 +54,8 @@ const developmentTools = new Set([
 export function createMcpServer({ legacyTools = false, development = false }: { legacyTools?: boolean; development?: boolean } = {}): McpServer {
   if (legacyTools && development) throw new Error("Choose either --development-tools or --legacy-tools.");
   const recent = new Map<string, number>();
+  const pendingFinds = new Map<string, Promise<ReturnType<ProjectContextApp["findFiles"]>>>();
+  let writesInProgress = 0;
   const server = new McpServer({ name: "project-context-mcp", version: PACKAGE_VERSION }, {
     instructions: "Start with storage_status and project_open once per repository connection. Reuse the project ID. " +
       "Start with project_context format=compact. Read files at returned lines and check warnings. Never slice serialized JSON. " +
@@ -60,7 +63,15 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
       "Use task_query to resume existing work. Review memory candidates individually before accepting.",
   });
   const register: McpServer["registerTool"] = (name, config, handler) => {
-    const tool = server.registerTool(name, config, handler);
+    const measured = (...args: unknown[]) => measureCall(name, args[0], async () => {
+      if (config.annotations?.readOnlyHint) return Reflect.apply(handler, undefined, args);
+      // A write may change the index independently of the file watcher.
+      pendingFinds.clear();
+      writesInProgress++;
+      try { return await Reflect.apply(handler, undefined, args); }
+      finally { writesInProgress--; }
+    });
+    const tool = server.registerTool(name, config, measured as typeof handler);
     if (development && !developmentTools.has(name)) tool.remove();
     return tool;
   };
@@ -286,8 +297,18 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId, query, limit }) => withApp(async (app) => {
-    await app.ensureProjectReady(projectId);
-    return app.findFiles(projectId, query, limit, await semanticCodeHits(app, projectId, query));
+    const watch = await app.ensureProjectReady(projectId);
+    const find = async () => app.findFiles(projectId, query, limit, await semanticCodeHits(app, projectId, query));
+    if (writesInProgress || !watch || watch.lastError || watch.pending || watch.indexing) return find();
+    // Every caller flushes pending changes first. Share only overlapping reads of the same generation.
+    const key = JSON.stringify([app.storageRoot, projectId, query, limit, watch.rootPath,
+      watch.startedAt, watch.lastEventAt, watch.lastIndexAt]);
+    const pending = pendingFinds.get(key);
+    if (pending) return pending;
+    const run = find();
+    pendingFinds.set(key, run);
+    try { return await run; }
+    finally { if (pendingFinds.get(key) === run) pendingFinds.delete(key); }
   }));
 
   register("project_search", {
@@ -305,7 +326,7 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
   }));
 
   register("project_context", {
-    description: "Start with format=compact for ranked paths, lines, warnings and scoped evidence. Optional relatedProjectIds and intent select compact mode. Default full preserves the original schema.",
+    description: "Start with format=compact for ranked paths, lines, warnings and scoped evidence. Check budget.omitted and shortened. A relation may include also pairs [target,line] for the same source, caller and type. Optional relatedProjectIds and intent select compact mode. Default full preserves the original schema.",
     outputSchema,
     inputSchema: {
       projectId: z.string().min(1),

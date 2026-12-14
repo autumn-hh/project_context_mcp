@@ -8,6 +8,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createMcpServer } from "../src/mcp/server.js";
+import { startUiServer } from "../src/ui/server.js";
+import { measureCall } from "../src/monitor/capture.js";
 import { estimateTokens } from '../src/context/context-service.js';
 import { ProjectContextApp } from "../src/core/app.js";
 
@@ -49,6 +51,47 @@ describe("Project Context MCP", () => {
       else process.env[name] = value;
     }
     await rm(tempRoot, { recursive: true, force: true });
+  });
+
+  it('reports local tool calls through the authenticated monitor without exposing arguments', async () => {
+    const server = createMcpServer();
+    const client = new Client({ name: 'monitor-test', version: '1' });
+    const [a,b] = InMemoryTransport.createLinkedPair();
+    const ui = await startUiServer({ openBrowser: false, monitor: true });
+    const previous = process.env.PROJECT_CONTEXT_MONITOR;
+    try {
+      expect(new URL(ui.launchUrl).searchParams.get('view')).toBe('monitor');
+      process.env.PROJECT_CONTEXT_MONITOR = '1';
+      await Promise.all([server.connect(b), client.connect(a)]);
+      const projectId = object(await call(client, 'project_open', { root: projectRoot })).id;
+      const query = 'privatequerymarkertest';
+      for (let i = 0; i < 2; i++) await call(client, 'project_search', { projectId, query });
+      const compact = object(await call(client, 'project_context', { projectId, task: query, format: 'compact' }));
+      const error = await client.callTool({name:'project_context', arguments:{projectId,task:query,format:'full',intent:'debug'}});
+      expect(error.isError).toBe(true);
+      await expect(measureCall('project_list', {}, () => { throw new Error(query); })).rejects.toThrow(query);
+      process.env.PROJECT_CONTEXT_MONITOR = '0';
+      await call(client, 'project_list', {});
+      const headers = {Origin: ui.url, 'X-Project-Context-UI': '1', 'Content-Type':'application/json'};
+      const url = ui.url + '/api/monitor';
+      expect((await fetch(url, {headers})).status).toBe(401);
+      const token = new URLSearchParams(new URL(ui.launchUrl).hash.slice(1)).get('token');
+      const session = await fetch(ui.url + '/api/session', {method:'POST', headers, body:JSON.stringify({token})});
+      const cookie = session.headers.get('set-cookie')!.split(';')[0]!;
+      const read = (suffix = '') => fetch(url + suffix, {headers:{...headers, cookie}});
+      const report = await (await read()).json();
+      expect(report.summary).toMatchObject({calls:6, failed:2, queries:4, repeats:1, contexts:1, compact:1,
+        tokens:object(compact.budget).usedTokens});
+      expect(JSON.stringify(report)).not.toMatch(/privatequerymarkertest|fingerprint|README/);
+      expect((await (await read('?hours=1&projectId=' + projectId)).json()).summary.calls).toBe(5);
+      expect((await read('?hours=2')).status).toBe(400);
+    } finally {
+      if (previous === undefined) delete process.env.PROJECT_CONTEXT_MONITOR;
+      else process.env.PROJECT_CONTEXT_MONITOR = previous;
+      await client.close();
+      await server.close();
+      await ui.close();
+    }
   });
 
   it('puts cross-project evidence first and preserves the full context contract', async () => {

@@ -1,3 +1,4 @@
+import { MONITOR_HTML, MONITOR_CSS, MONITOR_JS } from "./monitor-assets.js";
 import { TEAM_EDITOR_HTML, TEAM_WORKSPACE_CSS, TEAM_WORKSPACE_JS } from "./team-workspace-assets.js";
 import { REMOTE_BACKUP_HTML, TEAM_WORKSPACE_HTML, REMOTE_BACKUP_CSS, REMOTE_BACKUP_JS } from "./remote-backup-assets.js";
 import { MEMORY_GRAPH_HTML, MEMORY_GRAPH_CSS, MEMORY_GRAPH_JS } from "./memory-graph-assets.js";
@@ -16,26 +17,30 @@ export const UI_HTML = String.raw`<!doctype html>
 </head>
 <body>
   <header class="app-header">
-    <div class="brand">
-      <span class="brand-mark">PC</span>
-      <div><strong>Project Context</strong><span>项目与工作记忆</span></div>
-    </div>
+    <div class="brand" title="Project Context"><span class="brand-mark" aria-label="Project Context">PC</span></div>
     <nav class="view-tabs" aria-label="主要视图">
-      <button class="tab active" data-view="task" aria-pressed="true"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 5h10M7 10h10M7 15h10M2 5h1M2 10h1M2 15h1"/></svg>任务流水线</button>
-      <button class="tab" data-view="portrait" aria-pressed="false"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="14" height="14" rx="2"/><path d="M3 8h14M8 8v9"/></svg>项目画像</button>
-      <button class="tab" data-view="rules" aria-pressed="false"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h4m4 0h6M3 14h8m4 0h2"/><circle cx="9" cy="6" r="2"/><circle cx="13" cy="14" r="2"/></svg>规则</button>
-      <button class="tab" data-view="context" aria-pressed="false"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m10 2 8 4-8 4-8-4 8-4ZM2 10l8 4 8-4M2 14l8 4 8-4"/></svg>上下文</button>
-      <button class="tab" data-view="team" aria-pressed="false">团队知识</button>
+      <button class="tab active" data-view="task" aria-pressed="true"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 5h10M7 10h10M7 15h10M2 5h1M2 10h1M2 15h1"/></svg>任务</button>
+      <button class="tab" data-view="portrait" aria-pressed="false"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="14" height="14" rx="2"/><path d="M3 8h14M8 8v9"/></svg>项目</button>
+      <button class="tab" data-view="knowledge" aria-pressed="false"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h4m4 0h6M3 14h8m4 0h2"/><circle cx="9" cy="6" r="2"/><circle cx="13" cy="14" r="2"/></svg>知识</button>
+      <button class="tab" data-view="monitor" aria-pressed="false"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M1 10h4l3-7 4 14 3-7h4"/></svg>监测</button>
     </nav>
-    <div class="local-state"><span class="status-dot"></span><div><strong>本机工作台</strong><span id="knowledge-location">代码与个人数据：本机</span></div></div>
+    <div class="local-state" tabindex="0" aria-describedby="knowledge-location">
+      <span class="status-dot"></span><strong>本机</strong>
+      <span id="knowledge-location" role="tooltip">代码与个人数据：本机</span>
+    </div>
   </header>
 
   <main>
+    <nav id="knowledge-nav" aria-label="知识管理" hidden>
+      <button type="button" data-view="rules" aria-pressed="true">个人规则</button>
+      <button type="button" data-view="team" aria-pressed="false">团队知识</button>
+    </nav>
+    ${MONITOR_HTML}
     ${TEAM_WORKSPACE_HTML}
     ${TEAM_EDITOR_HTML}
     <section id="portrait-view" class="portrait-view" hidden>
       <header class="portrait-toolbar">
-        <div><h1>项目画像</h1></div>
+        <h1 class="sr-only">项目画像</h1>
         <div class="portrait-actions">
           <div class="field"><label for="portrait-project">项目</label><select id="portrait-project"></select></div>
           <button id="edit-project" class="secondary-button" type="button">编辑项目</button>
@@ -184,7 +189,7 @@ export const UI_HTML = String.raw`<!doctype html>
 
     <section id="task-view" class="task-view">
       <header class="task-toolbar">
-        <h1>任务流水线</h1>
+        <h1 class="sr-only">任务流水线</h1>
         <div class="task-toolbar-actions">
           <div class="task-project-picker">
             <label for="task-project-search">切换项目</label>
@@ -193,6 +198,7 @@ export const UI_HTML = String.raw`<!doctype html>
             <select id="task-project" hidden></select>
           </div>
           <div class="task-live-state" aria-label="自动刷新已开启"><span></span>实时更新</div>
+          <button class="secondary-button" id="open-context" aria-label="组装上下文" title="组装上下文" aria-haspopup="dialog" aria-controls="context-drawer"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m10 2 8 4-8 4-8-4 8-4ZM2 10l8 4 8-4M2 14l8 4 8-4"/></svg><span>组装上下文</span></button>
           <button id="refresh-tasks" class="secondary-button" type="button">刷新</button>
           <button id="task-dispatch-new" class="primary-button" type="button" disabled>下发任务</button>
         </div>
@@ -234,7 +240,8 @@ export const UI_HTML = String.raw`<!doctype html>
 
       <section class="rule-list-panel" aria-labelledby="rule-list-title">
         <header class="panel-header">
-          <div><h1 id="rule-list-title">全部规则</h1><p id="rule-count">0 条规则</p></div>
+          <h1 id="rule-list-title" class="sr-only">规则列表</h1>
+          <p id="rule-count">0 条规则</p>
           <button id="new-rule" class="primary-button" type="button">新建规则</button>
         </header>
         <div class="search-row">
@@ -270,19 +277,20 @@ export const UI_HTML = String.raw`<!doctype html>
       </section>
     </section>
 
-    <section id="context-view" class="context-view" hidden>
-      <header class="context-header"><div><span class="panel-label">实际组装结果</span><h1>上下文预览</h1></div></header>
+  </main>
+  <dialog id="context-drawer" class="context-view" aria-labelledby="context-title">
+      <header><h2 id="context-title">组装上下文</h2><button type="button" class="secondary-button" id="close-context">关闭</button></header>
       <div class="context-controls">
         <div class="field"><label for="context-project">项目</label><select id="context-project"></select></div>
         <div class="field task-field"><label for="context-task">模拟当前任务</label><textarea id="context-task" rows="3" placeholder="例如：修改认证模块的刷新令牌逻辑"></textarea></div>
         <div class="field budget-field"><label for="context-budget">Token 预算</label><input id="context-budget" type="number" min="500" max="100000" step="500" value="4000"></div>
         <button id="preview-context" class="primary-button" type="button">生成预览</button>
       </div>
+      <p id="context-status" role="status"></p>
       <div id="context-summary" class="context-summary" hidden></div>
       <div id="context-results" class="context-results"></div>
       <div id="empty-context" class="empty-state context-empty"><strong>选择项目并输入任务</strong><span>预览本次会进入模型上下文的个人规则、项目记忆、任务进度和代码证据。</span></div>
-    </section>
-  </main>
+  </dialog>
 
   <dialog id="migration-dialog" aria-labelledby="migration-title">
     <div class="migration-body"><h2 id="migration-title">升级索引：先选择搜索范围</h2>
@@ -349,22 +357,17 @@ export const UI_CSS = String.raw`:root {
 body { margin: 0; min-width: 320px; background: var(--bg); color: var(--text); font-size: 14px; letter-spacing: 0; }
 button, input, select, textarea { font: inherit; letter-spacing: 0; }
 button { cursor: pointer; }
-.app-header { height: 72px; display: grid; grid-template-columns: minmax(230px, 1fr) auto minmax(230px, 1fr); align-items: center; padding: 0 24px; background: #16221d; color: #fff; border-bottom: 1px solid #2d3b35; box-shadow: 0 5px 18px rgba(13,25,19,.16); }
+.app-header { display: flex; flex-direction: column; align-items: center; background: var(--surface); }
 .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .brand-mark { width: 36px; height: 36px; display: grid; place-items: center; border: 1px solid rgba(255,255,255,.45); background: #e9f3ee; color: #184b38; border-radius: 6px; font-weight: 900; font-size: 12px; box-shadow: 0 5px 14px rgba(0,0,0,.14); }
-.brand div { display: flex; flex-direction: column; min-width: 0; }
-.brand strong { font-size: 14px; line-height: 1.2; }
-.brand div span { color: #9daea6; font-size: 10px; margin-top: 3px; }
 .view-tabs { display: flex; align-items: center; gap: 3px; padding: 4px; border: 1px solid #35443d; border-radius: 6px; background: #101a16; }
 .tab { min-width: 0; height: 38px; padding: 0 15px; border: 0; border-radius: 4px; background: transparent; color: #aebdb6; font-size: 12px; font-weight: 700; white-space: nowrap; }
 .tab:hover { color: #fff; background: #26342e; }
 .tab.active { color: #123d2d; background: #e8f4ee; box-shadow: 0 2px 8px rgba(0,0,0,.16); }
 .local-state { justify-self: end; display: flex; align-items: center; gap: 9px; color: #bdc8c3; }
-.local-state div { display: grid; gap: 2px; }
 .local-state strong { color: #e5ede9; font-size: 11px; }
-.local-state div span { color: #8fa199; font-size: 9px; }
 .status-dot { width: 7px; height: 7px; border-radius: 50%; background: #58b98d; box-shadow: 0 0 0 3px rgba(88,185,141,.15); }
-main { height: calc(100vh - 72px); overflow: hidden; }
+main { height: 100dvh; overflow: hidden; }
 .rules-layout { height: 100%; display: grid; grid-template-columns: 210px minmax(300px, 420px) minmax(440px, 1fr); }
 .scope-panel, .rule-list-panel, .editor-panel { min-height: 0; background: var(--surface); }
 .scope-panel { padding: 22px 14px; border-right: 1px solid var(--line); background: var(--surface-muted); overflow-y: auto; }
@@ -847,13 +850,9 @@ dialog p { color: var(--muted); line-height: 1.5; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 [hidden] { display: none !important; }
 @media (max-width: 980px) {
-  .app-header { grid-template-columns: 1fr auto; }
-  .view-tabs { order: 3; grid-column: 1 / -1; height: 44px; justify-content: center; padding: 3px; border-width: 1px 0 0; border-radius: 0; background: #101a16; }
-  .local-state { display: none; }
-  .app-header { height: 116px; }
-  main { height: calc(100vh - 116px); }
+
   .rules-layout { grid-template-columns: 190px minmax(280px, 1fr); }
-  .editor-panel { display: none; position: fixed; z-index: 5; top: 116px; right: 0; bottom: 0; width: min(560px, calc(100vw - 40px)); box-shadow: -8px 0 28px rgba(20,32,27,.15); }
+  .editor-panel { display: none; position: fixed; z-index: 5; top: 52px; right: 0; bottom: 0; width: min(560px, calc(100vw - 40px)); box-shadow: -8px 0 28px rgba(20,32,27,.15); }
   .editor-panel.open { display: block; }
   .icon-button { display: grid; }
   .context-controls { grid-template-columns: 1fr 1fr; }
@@ -869,14 +868,14 @@ dialog p { color: var(--muted); line-height: 1.5; }
   .graph-workspace { grid-template-columns: minmax(0, 1fr) 280px; }
 }
 @media (max-width: 640px) {
-  .app-header { padding: 0 14px; }
+
   .rules-layout { display: block; overflow-y: auto; }
   .scope-panel { border-right: 0; border-bottom: 1px solid var(--line); padding: 12px; }
   .scope-nav { display: flex; overflow-x: auto; margin-bottom: 12px; }
   .scope-button { width: auto; flex: 0 0 auto; gap: 8px; }
   .compact-field, .check-row { display: none; }
   .rule-list-panel { min-height: calc(100vh - 210px); border-right: 0; }
-  .editor-panel { top: 116px; left: 0; width: 100vw; }
+  .editor-panel { left: var(--rail); width: auto; }
   .two-columns { grid-template-columns: 1fr; }
   #rule-form { padding: 18px 16px 90px; }
   .form-actions { position: fixed; z-index: 6; left: 0; right: 0; bottom: 0; padding: 12px 16px; background: #fff; border-top: 1px solid var(--line); }
@@ -960,6 +959,7 @@ ${REMOTE_BACKUP_CSS}
 ${TEAM_WORKSPACE_CSS}
 ${MEMORY_GRAPH_CSS}
 ${TASK_DISPATCH_CSS}
+${MONITOR_CSS}
 `;
 
 export const UI_JS = String.raw`(function () {
@@ -991,10 +991,11 @@ export const UI_JS = String.raw`(function () {
     populateStaticOptions();
     try {
       await establishSession();
+      if (new URLSearchParams(location.search).get("view") === "monitor") switchView("monitor");
       await loadConnectionStatus();
       await refresh(true);
       newRule(false);
-      await loadTaskView(false, false);
+      if (!document.getElementById("task-view").hidden) await loadTaskView(false, false);
       window.setInterval(refreshWatchedPortrait, 1500);
       window.setInterval(refreshTaskActivity, 2500);
     } catch (error) {
@@ -1010,7 +1011,7 @@ export const UI_JS = String.raw`(function () {
       "rule-content", "rule-reason", "version-note", "delete-rule", "reactivate-rule", "save-rule", "confirm-dialog",
       "editor-panel", "editor-close",
       "context-project", "context-task", "context-budget", "preview-context", "context-results",
-      "context-summary", "empty-context",
+      "context-summary", "empty-context", "context-drawer", "context-status", "open-context", "close-context",
       "storage-path", "storage-usage", "storage-counts", "refresh-storage", "cleanup-retention", "preview-cleanup", "execute-cleanup", "cleanup-result", "maintenance-auto", "maintenance-retention", "maintenance-interval", "save-maintenance", "maintenance-result", "ranking-settings-form", "ranking-business-chunk", "ranking-business-symbol", "ranking-memory", "ranking-low-chunk", "ranking-low-symbol", "reset-ranking", "save-ranking", "ranking-settings-status", "ranking-settings-result",
       "cleanup-details", "cleanup-details-title", "cleanup-details-note", "cleanup-details-table", "cleanup-history-count", "cleanup-history-list",
       "recent-index-count", "recent-index-list", "index-log-limit", "index-log-status", "index-log-prev", "index-log-next", "index-log-page", "cleanup-history-limit", "refresh-index-logs",
@@ -1034,11 +1035,12 @@ export const UI_JS = String.raw`(function () {
 
   function bindEvents() {
     bindTaskDispatch();
+    bindMonitor();
     bindRemoteBackupEvents();
     bindMemoryGraphEvents();
     els["candidate-cancel"].addEventListener("click", function () { els["candidate-dialog"].close(); });
     els["candidate-form"].addEventListener("submit", saveReviewedCandidate);
-    document.querySelectorAll(".tab").forEach(function (button) {
+    document.querySelectorAll("button[data-view]").forEach(function (button) {
       button.addEventListener("click", function () { switchView(button.dataset.view); });
     });
     els["project-filter"].addEventListener("change", renderRules);
@@ -1053,6 +1055,9 @@ export const UI_JS = String.raw`(function () {
       if (els["confirm-dialog"].returnValue === "confirm") updateSelectedStatus("deleted");
     });
     els["reactivate-rule"].addEventListener("click", function () { updateSelectedStatus("active"); });
+    els["open-context"].addEventListener("click", openContext);
+    els["close-context"].addEventListener("click", function () { els["context-drawer"].close(); });
+    els["context-drawer"].addEventListener("input", clearContextPreview);
     els["preview-context"].addEventListener("click", previewContext);
     els["task-project"].addEventListener("change", function () {
       storeTaskProjectId(els["task-project"].value);
@@ -1160,7 +1165,7 @@ export const UI_JS = String.raw`(function () {
     els["graph-expand-two"].addEventListener("click", function () { expandGraph(2); });
     els["graph-detail-close"].addEventListener("click", function () { els["graph-details"].classList.remove("open"); });
     window.addEventListener("keydown", function (event) {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && !document.getElementById("rules-view").hidden) {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && !els["context-drawer"].open && !document.getElementById("rules-view").hidden) {
         event.preventDefault(); els["rule-form"].requestSubmit();
       }
     });
@@ -1190,6 +1195,7 @@ export const UI_JS = String.raw`(function () {
   }
 
   function renderProjectOptions() {
+    updateMonitorProjects();
     [els["project-filter"], els["rule-project"], els["context-project"], els["portrait-project"], els["task-project"]].forEach(function (select, index) {
       var current = select.value;
       if (select === els["task-project"] && !current) current = readTaskProjectId();
@@ -1442,18 +1448,47 @@ export const UI_JS = String.raw`(function () {
     } catch (error) { toast(error.message || String(error), true); }
   }
 
+  var contextRevision = 0;
+  function clearContextPreview() {
+    contextRevision++;
+    els["context-status"].textContent = "";
+    els["context-summary"].hidden = true;
+    els["context-results"].replaceChildren();
+    els["empty-context"].hidden = false;
+    els["preview-context"].disabled = false;
+  }
+
+  function openContext() {
+    if (!els["context-task"].value.trim()) {
+      var project = document.querySelector("main > section:not([hidden]) :is(#task-project,#portrait-project,#project-filter,#mon-project)");
+      var current = state.taskDetailCache;
+      var task = !document.getElementById("task-view").hidden && current && current.key === state.selectedTaskId && current.task;
+      var id = task ? task.projectId : project && project.value;
+      if (id && projectById(id)) {
+        els["context-project"].value = id;
+        if (task) els["context-task"].value = task.goal;
+      }
+    }
+    els["context-drawer"].showModal();
+    els["context-task"].focus();
+  }
+
   async function previewContext() {
+    var revision = ++contextRevision;
+    var status = els["context-status"];
     var projectId = els["context-project"].value;
     var task = els["context-task"].value.trim();
-    if (!projectId || !task) { toast("请选择项目并填写模拟任务", true); return; }
+    if (!projectId || !task) { status.textContent = "请选择项目并填写模拟任务"; return; }
+    status.textContent = "正在组装…";
     els["preview-context"].disabled = true;
     try {
       var context = await fetchJson("/api/context-preview", { method: "POST", body: {
         projectId: projectId, task: task, budgetTokens: Number(els["context-budget"].value)
       }});
-      renderContext(context); toast("上下文预览已生成");
-    } catch (error) { toast(error.message || String(error), true); }
-    finally { els["preview-context"].disabled = false; }
+      if (revision !== contextRevision) return;
+      renderContext(context); status.textContent = "预览已生成";
+    } catch (error) { if (revision === contextRevision) status.textContent = error.message || String(error); }
+    finally { if (revision === contextRevision) els["preview-context"].disabled = false; }
   }
 
   function renderContext(context) {
@@ -2226,7 +2261,7 @@ export const UI_JS = String.raw`(function () {
     var focusBand = element("section", "task-focus");
     var heading = element("div", "task-focus-heading");
     var title = element("div", "task-focus-title");
-    title.append(element("span", "panel-label", "任务目标"), element("h2", "", task.goal));
+    title.append(element("h2", "", task.goal));
     title.append(element("p", "task-identity-line", task.projectName + (task.projectArchived ? "（已归档）" : "") + " · 更新于 " + formatRelativeTime(task.updatedAt)));
     heading.append(title, element("span", "status-badge " + task.status, taskStageLabel(task)));
     var meta = element("div", "task-focus-meta");
@@ -2353,7 +2388,7 @@ export const UI_JS = String.raw`(function () {
     var panel = element("section", "task-stepper flow-" + (blocked ? "blocked" : task.status)); panel.setAttribute("aria-label", "任务记录阶段");
     var header = element("div", "task-stepper-head");
     var heading = element("div", "flow-heading");
-    heading.append(element("span", "flow-eyebrow", "WORKFLOW"), element("strong", "", "任务流水线"));
+    heading.append(element("strong", "", "任务进度"));
     header.append(heading, element("span", "flow-status", blocked ? "等待解除阻塞" : task.status === "completed" ? "已收尾" : task.status === "cancelled" ? "已取消 · 记录保留" : "当前记录 · " + ["任务建立", "进展更新", "验证记录", "任务收尾"][stage]));
     panel.append(header);
     var steps = element("ol", "task-steps");
@@ -2370,7 +2405,7 @@ export const UI_JS = String.raw`(function () {
       var rail = element("span", "flow-rail"); rail.setAttribute("aria-hidden", "true");
       step.append(rail, indicator, copy); steps.append(step);
     });
-    panel.append(steps, element("p", "flow-caption", "阶段随检查点更新，执行回执见下方「任务指令」。"));
+    panel.append(steps, element("p", "flow-caption", "阶段依据检查点更新，执行回执见「任务指令」。"));
     if (task.status === "cancelled") panel.append(element("p", "task-cancelled-note", "任务已取消，已有进展与验证记录仍保留。"));
     return panel;
   }
@@ -3386,11 +3421,29 @@ export const UI_JS = String.raw`(function () {
   ${TEAM_WORKSPACE_JS}
   ${MEMORY_GRAPH_JS}
   ${TASK_DISPATCH_JS}
+  ${MONITOR_JS}
 
+  var knowledgeView = "rules";
   function switchView(view) {
-    ["portrait", "task", "rules", "context", "team"].forEach(function (name) { document.getElementById(name + "-view").hidden = name !== view; });
-    document.querySelectorAll(".tab").forEach(function (button) { var selected = button.dataset.view === view; button.classList.toggle("active", selected); button.setAttribute("aria-pressed", String(selected)); });
-    if ((view === "portrait" || view === "rules" || view === "context") && !state.rulesLoaded) {
+    if (view === "knowledge") view = knowledgeView;
+    var knowledge = view === "rules" || view === "team";
+    if (knowledge) knowledgeView = view;
+    document.getElementById("knowledge-nav").hidden = !knowledge;
+    var toolbars = { task: ".task-toolbar-actions", portrait: ".portrait-actions", monitor: ".mon-controls" };
+    var toolbar = document.querySelector(knowledge ? "#knowledge-nav" : toolbars[view]);
+    toolbar.insertBefore(els["open-context"], toolbar.querySelector("#refresh-tasks, #edit-project, #mon-refresh"));
+    var url = new URL(location.href);
+    if (view === "monitor") url.searchParams.set("view", "monitor");
+    else if (url.searchParams.get("view") === "monitor") url.searchParams.delete("view");
+    if (url.href !== location.href) history.replaceState(null, "", url);
+    ["portrait", "task", "rules", "team", "monitor"].forEach(function (name) { document.getElementById(name + "-view").hidden = name !== view; });
+    refreshMonitor();
+    document.querySelectorAll("button[data-view]").forEach(function (button) {
+      var selected = button.dataset.view === "knowledge" ? knowledge : button.dataset.view === view;
+      button.classList.toggle("active", selected);
+      button.setAttribute("aria-pressed", String(selected));
+    });
+    if ((view === "portrait" || view === "rules") && !state.rulesLoaded) {
       if (!state.deferredRefresh) state.deferredRefresh = refresh(false).finally(function () { state.deferredRefresh = null; });
       state.deferredRefresh.then(function () { if (view === "portrait" && !document.getElementById("portrait-view").hidden) loadPortrait(false); }).catch(function (error) { toast(error.message || String(error), true); });
     } else if (view === "portrait") loadPortrait(false);

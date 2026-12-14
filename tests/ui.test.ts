@@ -157,7 +157,7 @@ describe("localhost rule manager", () => {
     const session = await api(origin, "/api/session", { method: "POST", body: { token } });
     expect(session.response.status).toBe(200);
     const cookie = session.response.headers.get("set-cookie")?.split(";")[0];
-    expect(cookie).toMatch(/^project_context_ui=/);
+    expect(cookie).toMatch(new RegExp("^project_context_ui_" + launch.port + "="));
     const browserStyleGet = await fetch(`${origin}/api/bootstrap`, {
       headers: { "X-Project-Context-UI": "1", Cookie: cookie ?? "" },
     });

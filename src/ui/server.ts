@@ -1,3 +1,7 @@
+import { loadGlobalConfig } from "../config/paths.js";
+import { monitorEnabled } from "../monitor/capture.js";
+import { readCalls } from "../monitor/store.js";
+import { monitorReport } from "../monitor/report.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -103,6 +107,7 @@ export interface UiServerHandle {
 export async function startUiServer(options: {
   port?: number;
   openBrowser?: boolean;
+  monitor?: boolean;
 } = {}): Promise<UiServerHandle> {
   const sessionToken = randomBytes(32).toString("base64url");
   const migrationJobs = new MigrationJobs();
@@ -125,7 +130,7 @@ export async function startUiServer(options: {
   }
   expectedOrigin = `http://127.0.0.1:${address.port}`;
   const stopSessionExecutor = startSessionExecutor();
-  const launchUrl = `${expectedOrigin}/#token=${encodeURIComponent(sessionToken)}`;
+  const launchUrl = `${expectedOrigin}/${options.monitor ? "?view=monitor" : ""}#token=${encodeURIComponent(sessionToken)}`;
   if (options.openBrowser !== false) openBrowser(launchUrl);
   return {
     url: expectedOrigin,
@@ -171,6 +176,8 @@ async function routeRequest(
       sendJson(response, 403, { code: "INVALID_ORIGIN", message: "Request origin is not authorized." });
       return;
     }
+    // Browsers share cookies across ports. Isolate concurrent local workbenches.
+    const cookieName = SESSION_COOKIE + "_" + new URL(expectedOrigin).port;
     if (request.method === "POST" && url.pathname === "/api/session") {
       const body = await readJsonBody(request);
       const token = typeof body.token === "string" ? body.token : "";
@@ -178,12 +185,22 @@ async function routeRequest(
         sendJson(response, 401, { code: "INVALID_SESSION", message: "The UI launch session is invalid or expired." });
         return;
       }
-      response.setHeader("Set-Cookie", `${SESSION_COOKIE}=${sessionToken}; HttpOnly; SameSite=Strict; Path=/`);
+      response.setHeader("Set-Cookie", `${cookieName}=${sessionToken}; HttpOnly; SameSite=Strict; Path=/`);
       sendJson(response, 200, { established: true });
       return;
     }
-    if (!authenticated(request, sessionToken)) {
+    if (!authenticated(request, sessionToken, cookieName)) {
       sendJson(response, 401, { code: "AUTHENTICATION_REQUIRED", message: "Open the UI using the current launch address." });
+      return;
+    }
+
+    if (request.method === "GET" && url.pathname === "/api/monitor") {
+      const hours = Number(z.enum(["1", "24", "168"]).parse(url.searchParams.get("hours") ?? "24"));
+      const projectId = url.searchParams.get("projectId") || undefined;
+      const { storageRoot } = await loadGlobalConfig();
+      const now = Date.now();
+      const calls = readCalls(storageRoot, now - hours * 3_600_000 - 300_000, projectId);
+      sendJson(response, 200, monitorReport(calls, hours, now, monitorEnabled()));
       return;
     }
 
@@ -806,12 +823,12 @@ function validApiOrigin(request: IncomingMessage, expectedOrigin: string): boole
   return originAllowed && request.headers["x-project-context-ui"] === "1";
 }
 
-function authenticated(request: IncomingMessage, sessionToken: string): boolean {
+function authenticated(request: IncomingMessage, sessionToken: string, cookieName: string): boolean {
   const cookies = Object.fromEntries((request.headers.cookie ?? "").split(";").flatMap((part) => {
     const index = part.indexOf("=");
     return index < 0 ? [] : [[part.slice(0, index).trim(), part.slice(index + 1).trim()]];
   }));
-  return safeEqual(cookies[SESSION_COOKIE] ?? "", sessionToken);
+  return safeEqual(cookies[cookieName] ?? "", sessionToken);
 }
 
 async function readJsonBody(request: IncomingMessage, allowEmpty = false): Promise<Record<string, unknown>> {
