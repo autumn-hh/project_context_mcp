@@ -530,7 +530,7 @@ MCP 的 `project_open` 会完成索引并自动启动受控 watcher；显式的 
 
 当注册的项目根目录本身名为 `.codex` 时，系统会自动排除 `sessions`、`.tmp`、`plugins/cache`、日志、附件、SQLite 状态和密钥存储等运行时目录。普通应用仓库中的同名目录仍可被索引。
 
-所有成功工具都会返回经过校验的 `structuredContent`，并保留 JSON `TextContent` 兼容旧客户端。为避免把同一份大结果重复放进模型上下文，超过约 2,000 个字符的 `TextContent` 会改为简短提示；完整结果仍在 `structuredContent.result` 中。MCP 和恢复任务提示的隐式 `project_context` 预算为 3,000 tokens，需要更多信息时请显式传入更高的 `budgetTokens`。
+所有成功工具都会返回经过校验的 `structuredContent`，并保留 JSON `TextContent` 兼容旧客户端。为避免把同一份大结果重复放进模型上下文，超过约 2,000 个字符的 `TextContent` 会改为简短提示；完整结果仍在 `structuredContent.result` 中。`compact` 省略 `budgetTokens` 时按任务和候选体积自动调整，单项目上限为 3,000 至 6,000，跨项目最高 10,000。显式传入的预算始终优先。`full` 和恢复任务提示仍默认 3,000。
 
 ## MCP 资源与提示词
 

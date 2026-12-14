@@ -51,7 +51,7 @@ function completedEvidence(db: SqliteDatabase, projectId: string, task: string, 
     .map(({id,goal}) => ({ projectId, kind:'completed', id, goal:preview(goal), summary:preview(String(summary.get(id) ?? '')) }));
 }
 
-export async function compactContext(app: ProjectContextApp, ids: string[], task: string, requestedTokens: number,
+export async function compactContext(app: ProjectContextApp, ids: string[], task: string, requestedTokens: number | undefined,
   mode: typeof intents[number], recent: Map<string, number>) {
   const start = performance.now();
   const detected = analyzeQuery(task).intent;
@@ -104,21 +104,37 @@ export async function compactContext(app: ProjectContextApp, ids: string[], task
 
 // Keep the first edge in its original shape. Additional [target, line] pairs
 // inherit only projectId, source, from and type from that edge.
-export function packCompact(groups: Group[], projects: string[], intent: string, requestedTokens: number,
+export function packCompact(groups: Group[], projects: string[], intent: string, explicitTokens?: number,
   calls = 1, start = performance.now()) {
+  const automatic = explicitTokens === undefined;
+  // Single-project ceilings depend on intent. Only repositories with hits add headroom.
+  const base = intent === 'locate' ? 3000 : ['explain','modify','develop'].includes(intent) ? 4500 : 6000;
+  const sources = groups.filter(g => g.files.length || g.evidence.length || g.warnings.length).length;
+  const ceiling = explicitTokens ?? Math.min(10000, base + 1500 * Math.max(0, sources-1));
   type Field = 'files'|'warnings'|'evidence';
   const count = (field: Field) => groups.reduce((n,g) => n + g[field].length, 0);
   const candidates = count('files') + count('warnings') + count('evidence');
   const next = intent === 'release' ? 'Read files and verify Git revision, backup and rollback' : 'Read listed files at indicated lines';
   function pack(groupEdges: boolean, limit: number) {
     const omitted = {files:count('files'), warnings:count('warnings'), evidence:count('evidence')};
-    const budget = {requestedTokens, usedTokens:requestedTokens, truncated:false, omitted, shortened:0};
+    const requestedTokens = explicitTokens ?? 1000;
+    const budget = {requestedTokens, usedTokens:requestedTokens, truncated:false, omitted, shortened:0,
+      ...(automatic ? {automatic:true} : {})};
     const metrics = {calls, elapsedMs:0, candidates, returned:0};
     const result = {files:[] as Item[], warningCount:omitted.warnings, warnings:[] as Item[],
       intent, projects, next, evidence:[] as Item[], budget, metrics};
 
     // The omitted counters only decrease. Reserve digits for elapsed, returned and shortened.
     let remaining = requestedTokens - estimateTokens(JSON.stringify(result)) - 6;
+    // Expand only for content we can actually include, without rerunning retrieval.
+    function fits(cost: number) {
+      if (cost <= remaining) return true;
+      const extra = Math.ceil((cost - remaining) / 500) * 500;
+      if (budget.requestedTokens + extra > ceiling) return false;
+      budget.requestedTokens += extra;
+      remaining += extra;
+      return true;
+    }
     const edges = new Map<string, Item>();
     function add(field: Field, item: Item, note: boolean) {
       const key = groupEdges && item.kind === 'relation'
@@ -128,7 +144,7 @@ export function packCompact(groups: Group[], projects: string[], intent: string,
         const pair = [item.to,item.line];
         const also = first.also as unknown[][] | undefined;
         const cost = estimateTokens(also ? ',' + JSON.stringify(pair) : ',"also":[' + JSON.stringify(pair) + ']');
-        if (cost > remaining) return;
+        if (!fits(cost)) return;
         if (also) also.push(pair);
         else first.also = [pair];
         remaining -= cost;
@@ -141,7 +157,7 @@ export function packCompact(groups: Group[], projects: string[], intent: string,
           entry = {...item, preview:Array.from(item.preview).slice(0,limit-1).join('') + '…'};
         }
         const cost = estimateTokens(JSON.stringify(entry) + ',');
-        if (cost > remaining) return;
+        if (!fits(cost)) return;
         if (entry !== item) budget.shortened++;
         if (key) { entry = {...entry}; edges.set(key,entry); }
         result[field].push(entry);
@@ -166,8 +182,8 @@ export function packCompact(groups: Group[], projects: string[], intent: string,
 
     return result;
   }
-  let best = pack(false,180);
-  for (const limit of [180,100,64,40]) {
+  let best = pack(automatic,180);
+  for (const limit of automatic ? [100,64,40] : [180,100,64,40]) {
     if (!best.budget.truncated) break;
     const attempt = pack(true,limit);
     if (attempt.files.length >= best.files.length && attempt.warnings.length >= best.warnings.length

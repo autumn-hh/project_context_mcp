@@ -13,10 +13,13 @@
   "projectId": "prj_front",
   "relatedProjectIds": ["prj_back"],
   "task": "核对物品柜上线所需的部署路径和发布包",
-  "format": "compact",
-  "budgetTokens": 1200
+  "format": "compact"
 }
 ```
+
+省略 `budgetTokens` 时，精简模式先合并同源代码关系，从 1,000 Token 起按实际内容以 500 为步长扩容。定位上限 3,000，解释、修改和开发上限 4,500，排错、影响分析、续办和发布上限 6,000。每多一个有候选的仓库，上限增加 1,500，总上限 10,000。达到上限后仍会尝试缩短普通记忆预览。需要固定预算时可传 500 至 100,000，如 `"budgetTokens": 1200`。
+
+自动模式返回 `budget.automatic=true`，`requestedTokens` 是本次分配额度，`usedTokens` 是实际估算量。通过 `omitted` 和 `shortened` 判断遗漏和缩短情况。预算按单次调用计算。
 
 1. 从 `structuredContent.result` 读取 `files`，按项目 ID、路径和行号核对原文。先为每个仓库选首条，再按预算补充。文件已经完成排序，命中后无需再用相同描述查找文件。
 2. 查看 `warningCount`、`warnings` 和 `budget.truncated`。警告数超过已展示数量时增加预算或分仓查询。不要截取序列化 JSON。长文本响应附带最多 500 字符的结构化结果提示，完整内容保留在结构化字段。

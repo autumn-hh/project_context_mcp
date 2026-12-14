@@ -117,6 +117,9 @@ describe("Project Context MCP", () => {
       await call(client,'task_complete',{projectId,taskId});
       const args = {projectId, task, relatedProjectIds:ids, budgetTokens:1200};
       const result = object(await call(client,'project_context',args));
+      expect(object(result.budget).requestedTokens).toBe(1200);
+      expect(object(result.budget).automatic).not.toBe(true);
+      expect(estimateTokens(JSON.stringify(result))).toBeLessThanOrEqual(1200);
       expect(result.projects).toEqual(ids);
       expect(result.intent).toBe('release');
       expect(result.evidence).toContainEqual(expect.objectContaining({id:taskId,projectId}));
@@ -142,12 +145,20 @@ describe("Project Context MCP", () => {
         projectId,task:'仓库盘点Word七章前后端生产更新 部署路径及发布包',format:'compact',
       }));
       expect(object(array(topical.files)[0]).path).toBe('仓库盘点七章操作说明.md');
+      const automatic = object(topical.budget);
+      expect(automatic.automatic).toBe(true);
+      expect(automatic.usedTokens).toBe(estimateTokens(JSON.stringify(topical)));
+      expect(automatic.usedTokens).toBeLessThanOrEqual(Number(automatic.requestedTokens));
       const small = object(await call(client,'project_context',{...args,budgetTokens:500,intent:'impact'}));
+      expect(object(small.budget).requestedTokens).toBe(500);
+      expect(object(small.budget).automatic).not.toBe(true);
       expect(small.intent).toBe('impact');
       expect(estimateTokens(JSON.stringify(small))).toBeLessThanOrEqual(500);
       expect(object(small.budget).usedTokens).toBe(estimateTokens(JSON.stringify(small)));
       const full = object(await call(client,'project_context',{projectId,task}));
       expect(full).toHaveProperty('relevant');
+      expect(object(full.budget).requestedTokens).toBe(3000);
+      expect(object(full.budget).automatic).not.toBe(true);
       expect(JSON.stringify(full)).not.toContain('api-deploy.md');
       await call(client,'project_watch',{action:'stop', projectId});
       const app = await ProjectContextApp.create();

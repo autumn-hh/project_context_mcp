@@ -528,7 +528,7 @@ When the registered project root itself is named `.codex`, runtime-only director
 `.tmp`, `plugins/cache`, logs, attachments, SQLite state, and secret stores are excluded automatically.
 Directories with the same names remain indexable in ordinary application repositories.
 
-Successful tools return validated `structuredContent` and retain JSON `TextContent` for older clients. To avoid placing the same large result into a model context twice, `TextContent` above roughly 2,000 characters is replaced with a short notice; the complete result remains in `structuredContent.result`. The implicit `project_context` budget for MCP calls and resume prompts is 3,000 tokens; pass a larger `budgetTokens` explicitly when needed.
+Successful tools return validated `structuredContent` and retain JSON `TextContent` for older clients. To avoid placing the same large result into a model context twice, `TextContent` above roughly 2,000 characters is replaced with a short notice; the complete result remains in `structuredContent.result`. Omit `budgetTokens` in compact mode for an adaptive budget based on intent and candidate size. Single-project ceilings range from 3,000 to 6,000 tokens, with up to 10,000 across projects. Explicit limits take precedence. Full mode and resume prompts still default to 3,000 tokens.
 
 ## MCP Resources And Prompts
 

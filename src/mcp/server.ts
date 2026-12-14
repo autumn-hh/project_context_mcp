@@ -334,7 +334,7 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
       format: z.enum(['compact','full']).optional(),
       relatedProjectIds: z.array(z.string().min(1)).max(3).default([]),
       intent: z.enum(intents).default('auto'),
-      budgetTokens: z.number().int().min(500).max(100_000).default(DEFAULT_CONTEXT_BUDGET_TOKENS),
+      budgetTokens: z.number().int().min(500).max(100_000).optional().describe('Omit for adaptive compact budgets or 3000 in full mode. Set an explicit token cap to override.'),
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId, task, budgetTokens, format, relatedProjectIds, intent }) => withApp(async (app) => {
