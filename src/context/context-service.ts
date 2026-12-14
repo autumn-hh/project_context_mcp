@@ -73,14 +73,18 @@ const TASK_CONTEXT_LIMIT = 10;
 const CODE_RELATION_SYMBOL_LIMIT = 12;
 const CODE_RELATION_LIMIT = 40;
 
-export function buildProjectContext(
+export function buildProjectContext(...args: Parameters<typeof collectProjectContext>): ProjectContext {
+  return fitBudget(collectProjectContext(...args).context);
+}
+
+export function collectProjectContext(
   db: SqliteDatabase,
   project: ProjectRecord,
   task: string,
   budgetTokens = DEFAULT_CONTEXT_BUDGET_TOKENS,
   userMemories: UserMemoryRecord[] = [],
   semantic: SearchHit[] = [],
-): ProjectContext {
+) {
   // Search code and knowledge independently so code hits cannot consume the
   // memory quota. Repository paths require indexed source evidence; explicit
   // external application identities are handled separately below.
@@ -180,6 +184,12 @@ export function buildProjectContext(
   const staleCount = count(db, "SELECT COUNT(*) AS count FROM memories WHERE status IN ('stale', 'conflicted')");
   const failedIndexCount = count(db, "SELECT COUNT(*) AS count FROM index_runs WHERE status = 'failed'");
   const warnings: string[] = [];
+  const latestRun = db.prepare(
+    "SELECT status, errors_json <> '[]' AS partial FROM index_runs ORDER BY started_at DESC, id DESC LIMIT 1",
+  ).get() as {status: string; partial: number} | undefined;
+  if (latestRun?.status === 'completed' && latestRun.partial) {
+    warnings.push('Latest index completed with errors. Check project_health and verify affected files before relying on search results.');
+  }
   if (staleCount > 0) warnings.push(`${staleCount} memories are stale or conflicted and require review.`);
   if (staleCount > 0) {
     const review = recallMemories(db, task, {
@@ -234,7 +244,7 @@ export function buildProjectContext(
     ...files.flatMap(({ hits, score, reasons }) =>
       hits[0] ? [{ ...hits[0], score, reasons }] : []),
   ].sort((a, b) => b.score - a.score).slice(0, SEARCH_HIT_CANDIDATE_LIMIT);
-  return fitBudget(context);
+  return { context, files };
 }
 
 function fitBudget(context: ProjectContext): ProjectContext {
@@ -294,7 +304,7 @@ function fitBudget(context: ProjectContext): ProjectContext {
   return copy;
 }
 
-function estimateTokens(value: string): number {
+export function estimateTokens(value: string): number {
   let cjk = 0;
   for (const character of value) {
     if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(character)) cjk += 1;

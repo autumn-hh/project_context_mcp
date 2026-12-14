@@ -1,6 +1,7 @@
 import type { SqliteDatabase } from "../storage/database.js";
 import { nowIso } from "../shared/ids.js";
 import { containsLikelySecret } from "./file-policy.js";
+import type { IndexMetrics } from "./indexer.js";
 
 export interface RunLogEntry {
   timestamp: string;
@@ -10,6 +11,7 @@ export interface RunLogEntry {
 }
 
 export interface RunLog {
+  metrics?: IndexMetrics;
   entries: RunLogEntry[];
   totalEvents: number;
   truncated: boolean;
@@ -53,5 +55,5 @@ export function createRunLogger(db: SqliteDatabase, runId: string) {
     // Once the bounded log is full, periodic rewrites would only change the event counter.
     if (final || log.totalEvents === 1 || (retained && log.totalEvents % 25 === 0)) flush();
   };
-  return { record, flush };
+  return { record, flush, setMetrics(value: IndexMetrics) { log.metrics = value; } };
 }

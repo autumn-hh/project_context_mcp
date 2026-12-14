@@ -4,6 +4,27 @@
 
 例如要「给订单页增加支付时间筛选」，把整句话作为 `project_context.task`，查看项目约束和代码线索。要比较多个候选文件时，将同一句话传给 `project_find_files.query`。再用实际找到的字段名检索定义与引用。推荐分数表示相对排序，修改前应核对源文件和行号。
 
+## 一次获取前后端线索
+
+两个仓库分别完成注册后，调用一次 `project_context` 即可联查。下例中的项目 ID 用各自 `project_open` 返回的值替换。
+
+```json
+{
+  "projectId": "prj_front",
+  "relatedProjectIds": ["prj_back"],
+  "task": "核对物品柜上线所需的部署路径和发布包",
+  "format": "compact",
+  "budgetTokens": 1200
+}
+```
+
+1. 从 `structuredContent.result` 读取 `files`，按项目 ID、路径和行号核对原文。先为每个仓库选首条，再按预算补充。文件已经完成排序，命中后无需再用相同描述查找文件。
+2. 查看 `warningCount`、`warnings` 和 `budget.truncated`。警告数超过已展示数量时增加预算或分仓查询。不要截取序列化 JSON。长文本响应附带最多 500 字符的结构化结果提示，完整内容保留在结构化字段。
+3. 查看 `evidence` 中的约束、任务和代码关系。长记忆只提供预览，按 ID 核对详情。发布和续办会从每个项目最近 60 条已完成任务中选最多 3 条线索。历史记录需要与当前 Git 版本、备份和回滚方案交叉核验。
+4. `metrics` 提供耗时、候选数、返回数与重复调用次数。计数只保留当前服务实例最近 128 种请求的摘要哈希和次数，重启清零。预算为结果 JSON 的估算值，不含协议外层。
+
+支持 `auto`、`locate`、`modify`、`debug`、`impact`、`develop`、`explain`、`release` 和 `resume` 意图。排错和影响分析优先展示代码关系。指定非默认意图或关联项目会启用精简格式，与显式 `full` 互斥。关联范围最多增加三个已登记、未归档且路径已授权的项目。详情见[索引刷新](index-readiness.md)、[索引诊断](index-validity.md)和[任务活动](task-workflow.md)。
+
 ## 开发精简模式
 
 执行 `node dist/mcp/server.js --development-tools` 可将本地工具清单缩减到 23 项。与 `--legacy-tools` 互斥。启动参数只影响当前服务的工具注册，资源与提示词保留，权限仍由现有访问控制决定。

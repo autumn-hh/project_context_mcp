@@ -31,6 +31,10 @@ New chat? It still remembers what matters in this repo.
 Install → [Install And Build](#install-and-build)  
 New to MCP? → [Beginner Setup](#beginner-setup-connect-an-mcp-client-and-initialize-projects-automatically)
 
+## Task retrieval and scheduling
+
+Use `project_context` with `format="compact"` for ranked paths, lines and warnings. Specify up to three additional repositories via `relatedProjectIds`. Existing calls retain the full schema. Use `project_open` with `mode="auto"` for repeated opens or `mode="fast"` to refresh a clean baseline in the background. Managed searches wait for reconciliation. Task lists include delivery and idle hints in `activity`. A launch receipt alone cannot confirm a live process.
+
 ## Complete Task Browsing and History
 
 Work stage is separate from lifecycle status: backlog, executing, acceptance, waiting, paused, and untriaged for legacy records without a stage. Completion requires a final conclusion, passed acceptance criteria with evidence, no remaining next actions/blockers, and passing latest results for recorded verification commands. Reopen omitted required work with `task_reopen`, preserving the original completion history. See [task workflow and CLI examples](docs/task-workflow.md) and [recall/audit evidence](docs/accuracy-task-workflow-2026-11-03.md). Rebuild and restart Web/MCP processes after upgrading.
@@ -410,7 +414,7 @@ Use project-context-mcp to retain sourced project knowledge across AI coding ses
 ## Session Workflow
 1. At the beginning of the first user turn in a repository, call `storage_status`.
 2. Call `project_open` with the repository's absolute root path and reuse the returned project ID. The MCP server synchronizes the index and manages change tracking for the current process.
-3. Before substantial implementation work, call `project_context` with the current task and `budgetTokens: 3000`; increase the budget explicitly only when the task needs a larger snapshot.
+3. Before substantial implementation work, call `project_context` with the current task and `format: "compact"` when available. For work spanning multiple repositories, include only explicitly relevant open projects in `relatedProjectIds`. Check warnings and read the ranked files at the indicated lines. Inspect structured fields directly without slicing serialized JSON. Use `project_find_files` for missing paths and `project_search` for targeted excerpts. Verify current Git state before releases.
 4. Use `project_search` for indexed text, symbols, memories, and code relationships instead of guessing. Managed pending changes are flushed before reads.
 5. For non-trivial work, call `task_start` with an appropriate stage and acceptance criteria. Save concrete progress/next actions with `task_checkpoint`; omitted fields are preserved and supplied arrays replace the field. Complete only after required verification passes, acceptance evidence is saved, and no next actions/blockers remain. Use `task_reopen` with a reason, requestId and latest task_history sequence as expectedRevision if required work was omitted. Completion flushes pending project changes.
 

@@ -27,6 +27,12 @@
 装好就能用 → [安装与构建](#安装与构建)  
 不会接 MCP → [小白教程](#小白教程接入-mcp-客户端并自动初始化项目)
 
+## 任务检索与调度
+
+建议使用 `project_context` 的 `format="compact"`。先看文件、行号和警告，再按需读取证据。前后端联查可通过 `relatedProjectIds` 显式选择最多三个关联项目。省略格式和扩展参数时保留原有完整结构。
+
+重复打开项目可用 `project_open` 的 `auto` 模式。大仓库有可靠基线时可用 `fast` 后台刷新，首次托管检索会等待同步。任务列表的 `activity` 可帮助判断排队和投递进度。详见[工具指南](docs/mcp-tool-guide.md)、[刷新策略](docs/index-readiness.md)和[异常路径与耗时](docs/index-validity.md)。
+
 ## 索引升级与空间回收
 
 启动 `node dist/cli.js ui --no-open`，打开输出中的 **`launchUrl`（包含本次启动的 token）**，进入 **项目画像 → 索引与存储 → 升级索引并回收空间**。
@@ -420,7 +426,7 @@ Use project-context-mcp to retain sourced project knowledge across AI coding ses
 ## Session Workflow
 1. At the beginning of the first user turn in a repository, call `storage_status`.
 2. Call `project_open` with the repository's absolute root path and reuse the returned project ID. The MCP server synchronizes the index and manages change tracking for the current process.
-3. Before substantial implementation work, call `project_context` with the current task and `budgetTokens: 3000`; increase the budget explicitly only when the task needs a larger snapshot.
+3. Before substantial implementation work, call `project_context` with the current task and `format: "compact"` when available. For work spanning multiple repositories, include only explicitly relevant open projects in `relatedProjectIds`. Check warnings and read the ranked files at the indicated lines. Inspect structured fields directly without slicing serialized JSON. Use `project_find_files` for missing paths and `project_search` for targeted excerpts. Verify current Git state before releases.
 4. Use `project_search` for indexed text, symbols, memories, and code relationships instead of guessing. Managed pending changes are flushed before reads.
 5. For non-trivial work, call `task_start` with an appropriate stage and acceptance criteria. Save concrete progress/next actions with `task_checkpoint`; omitted fields are preserved and supplied arrays replace the field. Complete only after required verification passes, acceptance evidence is saved, and no next actions/blockers remain. Use `task_reopen` with a reason, requestId and latest task_history sequence as expectedRevision if required work was omitted. Completion flushes pending project changes.
 

@@ -17,6 +17,25 @@
 
 `waitingReason` 保存等待条件或用户暂缓决定。`task_query.stage` 只筛选未完成任务；与 `status: completed` 或 `cancelled` 同用时返回空集。`task_list` 保留兼容接口；跨项目、阶段和分页使用 `task_query`。阶段不是锁或后台调度器，需要代理主动维护。
 
+## 结合会话回执判断任务活动
+
+对本地 MCP 的 `task_query` 或 `task_list` 传入 `includeActivity: true`，当前页每个任务会增加 `activity`。省略该选项保留原有返回结构。需要排查多个项目的执行情况时，可用一次 `task_query` 获取当前页的派发证据。
+
+```json
+{ "status": "in_progress", "stage": "executing", "includeActivity": true, "limit": 20 }
+```
+
+| 字段 | 如何解读 |
+| --- | --- |
+| `binding`、`sessionId` | `local` 是本机 Codex，`terminal` 是 CodeTerminal，`none` 表示没有绑定。分配中的新会话可能尚无 ID。 |
+| `instruction`、`delivery`、`pendingCount` | 优先展示已领取、已预留、已启动或投递情况不明的指令，其次展示最早待处理指令，再次展示最近的历史指令。待处理数统计仍处于 pending 的指令，可能包括已预留的一条。 |
+| `lastActivityAt`、`idleMs`、`stale` | 任务更新时间和所选投递时间取较新者。未关闭任务满 24 小时没有记录到活动时标记 stale，长时间运行的操作也可能出现此标记。 |
+| `state` | 优先展示任务的关闭、暂停或等待状态。其余根据上述记录判断。 |
+
+`queued` 表示待领取，`reserved` 表示已预留。`claimed` 和 `started` 只证明收到过领取或启动回执，无法确认进程此刻是否仍在运行。`unknown` 表示投递结果不明，重发前应核对原会话。`turn_finished`、`failed` 和 `interrupted` 说明一轮执行已结束，任务仍需独立验收。活动久未更新的执行或验收任务可能显示 `stale`。
+
+直接用 `task_start` 创建的执行中任务缺少派发证据时显示 `unconfirmed`。记录缺失或活动查询不可用时仅返回 `state: unavailable`。对等待审批、等待用户等情况，请在 `waitingReason` 中明确记录条件。这个查询只读取本地记录，不连接会话进程，不读取对话，也不会自动续租、重发或关闭任务。
+
 ## 检查点与完成条件
 
 `task_checkpoint` 是字段级 patch：省略保留现值，传入数组替换整个字段，`[]` 显式清空。`verification`、`acceptance` 也遵循此规则。追加验证时应提交保留旧条目的完整数组。历史事件保留；相同 `requestId` 只用于相同载荷的重试。

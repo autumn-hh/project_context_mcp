@@ -11,6 +11,8 @@ const hints = new Map<string, string[]>([
   ["支付", ["payment"]], ["筛选", ["filter"]], ["导出", ["export"]],
   ["用户", ["user"]], ["登录", ["login"]], ["权限", ["permission"]],
   ["退款", ["refund"]], ["库存", ["inventory", "stock"]], ["商品", ["product"]],
+  ["部署", ["deploy", "deployment"]], ["上线", ["deploy", "release"]],
+  ["发布包", ["release", "artifact"]], ["回滚", ["rollback"]], ["迁移", ["migration"]],
 ]);
 const businessWord = new RegExp('(' + [...hints.keys()].sort((a, b) => b.length - a.length).join('|') + ')', 'gu');
 const filler = /帮我|请问|一下|看一下|为什么|哪里|怎么|找到|查找|这个|新增|增加|修改|修复|管理|页面|功能|同时|支持|之后|逻辑|一个|的/gu;

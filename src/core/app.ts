@@ -218,11 +218,15 @@ export class ProjectContextApp {
 
   watchStart(projectId: string, debounceMs = DEFAULT_WATCH_DEBOUNCE_MS, initialIndex = true): ProjectWatchStatus {
     const project = this.projects.get(projectId);
-    return projectWatches.start(projectId, project.rootPath, debounceMs, initialIndex);
+    const watch = projectWatches.start(projectId, project.rootPath, debounceMs, initialIndex);
+    disabledWatches.delete(projectId);
+    return watch;
   }
 
   watchStop(projectId: string): ProjectWatchStatus {
-    return projectWatches.stop(projectId);
+    const watch = projectWatches.stop(projectId);
+    disabledWatches.add(projectId);
+    return watch;
   }
 
   watchList(): ProjectWatchStatus[] {
@@ -231,6 +235,74 @@ export class ProjectContextApp {
 
   watchFlush(projectId: string): Promise<ProjectWatchStatus | null> {
     return projectWatches.flushPending(projectId);
+  }
+
+  /** An ID survives a server restart, its watcher does not. Recover on the first managed read. */
+  async ensureProjectReady(projectId: string): Promise<ProjectWatchStatus | null> {
+    if (disabledWatches.has(projectId) || processFreshness.codeChanged()) return null;
+    const project = this.projects.get(projectId);
+    if (project.archivedAt) return null;
+    const watch = this.watchList().find((item) => item.projectId === projectId);
+    const pending = preparations.get(projectId);
+    if (pending) await pending.run;
+    else if (!watch || watch.rootPath !== project.rootPath || watch.lastError?.code === "WATCH_ERROR"
+        || (watch.lastError && !watch.pending && !watch.indexing)) {
+      try { await this.prepareProject(projectId, "fresh"); }
+      catch (error) {
+        if (isOutdatedProcessError(error)) return null;
+        throw error;
+      }
+    }
+    return this.watchFlush(projectId);
+  }
+
+  /** Only MCP owns process-lifetime watches. Short-lived CLI reads keep their previous behavior. */
+  async prepareProject(projectId: string, mode: "auto" | "fast" | "fresh" | "verify" = "fresh", options: IndexOptions = {}) {
+    if (processFreshness.codeChanged()) throw outdatedProcessError();
+    if (options.signal?.aborted) throw new ProjectContextError("INDEX_CANCELLED", "Project indexing was cancelled.");
+    const previous = this.watchList().find((item) => item.projectId === projectId);
+    const pending = preparations.get(projectId);
+    const lastClean = () => this.withDb(projectId, (db) => db.prepare(
+      "SELECT completed_at FROM (SELECT * FROM index_runs ORDER BY started_at DESC LIMIT 1) WHERE status='completed' AND errors_json='[]'",
+    ).pluck().get() as string | undefined);
+    const baseline = mode === "fast" ? lastClean() : undefined;
+    const watch = this.watchStart(projectId, DEFAULT_WATCH_DEBOUNCE_MS, false);
+    if (baseline) {
+      return {
+        managedIndex: null, watch: pending ? watch : projectWatches.refreshSoon(projectId),
+        freshness: "refreshing", indexedAt: baseline,
+        warnings: ["Background refresh in progress. Managed searches wait for reconciliation."],
+      };
+    }
+    if (!pending && mode === "auto" && previous?.rootPath === watch.rootPath && watch.lastIndexAt && !watch.lastError
+        && Date.now() - Date.parse(watch.lastIndexAt) < 24 * 60 * 60 * 1000) {
+      const flushed = await this.watchFlush(projectId);
+      const indexedAt = lastClean();
+      if (indexedAt && flushed) return { managedIndex: null, watch: flushed, freshness: "tracked", indexedAt };
+    }
+    const verifyContent = mode === "verify";
+    let managedIndex: Awaited<ReturnType<ProjectContextApp["index"]>>;
+    if (pending && (!verifyContent || pending.verifyContent)) {
+      managedIndex = await pending.run;
+    } else {
+      const run = projectWatches.refresh(projectId, (signal) => this.index(projectId, {
+        ...options, verifyContent, signal: options.signal ? AbortSignal.any([options.signal, signal]) : signal,
+      }));
+      preparations.set(projectId, { run, verifyContent });
+      try { managedIndex = await run; }
+      catch (error) {
+        if (!previous && projectWatches.list().some((item) => item.projectId === projectId)) projectWatches.stop(projectId);
+        throw error;
+      } finally {
+        if (preparations.get(projectId)?.run === run) preparations.delete(projectId);
+      }
+    }
+    const current = await this.watchFlush(projectId);
+    return {
+      managedIndex, watch: current,
+      freshness: managedIndex.errors.length ? "partial" : current?.lastError ? "degraded" : "fresh",
+      indexedAt: current?.lastIndexAt,
+    };
   }
 
   rememberUser(input: {
@@ -350,9 +422,9 @@ export class ProjectContextApp {
    * Whether an error-free run started after `time`, after waiting for any other process's run.
    * Watchers in several processes see the same file events; this lets all but one of them skip.
    */
-  async indexedSince(projectId: string, time: string): Promise<boolean> {
+  async indexedSince(projectId: string, time: string, signal?: AbortSignal): Promise<boolean> {
     return this.withDbAsync(projectId, async (db) => {
-      await waitForOtherIndexer(db);
+      await waitForOtherIndexer(db, signal);
       return Boolean(db.prepare(
         "SELECT 1 FROM index_runs WHERE status = 'completed' AND errors_json = '[]' AND started_at > ? LIMIT 1",
       ).get(time));
@@ -1165,7 +1237,9 @@ function safeMigrationDirectory(path: string): boolean {
 
 const activeMigrations = new Set<string>();
 const activeIndexes = new Set<string>();
-const projectWatches = new ProjectWatchService(async (projectId, changedAt) => {
+const disabledWatches = new Set<string>();
+const preparations = new Map<string, { run: ReturnType<ProjectContextApp["index"]>; verifyContent: boolean }>();
+const projectWatches = new ProjectWatchService(async (projectId, changedAt, signal) => {
   // An outdated process stops watching altogether; its client restarts it on the new build.
   if (processFreshness.codeChanged()) {
     projectWatches.stopAll();
@@ -1173,8 +1247,8 @@ const projectWatches = new ProjectWatchService(async (projectId, changedAt) => {
   }
   const app = await ProjectContextApp.create();
   try {
-    if (changedAt && await app.indexedSince(projectId, changedAt)) return;
-    await app.index(projectId);
+    if (changedAt && await app.indexedSince(projectId, changedAt, signal)) return;
+    await app.index(projectId, { signal });
   } catch (error) {
     if (!isOutdatedProcessError(error)) throw error;
     projectWatches.stopAll();
@@ -1185,6 +1259,8 @@ const projectWatches = new ProjectWatchService(async (projectId, changedAt) => {
 
 export function stopAllProjectWatches(): void {
   projectWatches.stopAll();
+  disabledWatches.clear();
+  preparations.clear();
 }
 
 function scalar(db: SqliteDatabase, sql: string): number {

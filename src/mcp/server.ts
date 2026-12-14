@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { compactContext, intents } from '../context/compact-context.js';
+import { withTaskActivity } from '../tasks/task-activity.js';
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import * as z from "zod/v4";
@@ -50,9 +52,11 @@ const developmentTools = new Set([
 
 export function createMcpServer({ legacyTools = false, development = false }: { legacyTools?: boolean; development?: boolean } = {}): McpServer {
   if (legacyTools && development) throw new Error("Choose either --development-tools or --legacy-tools.");
+  const recent = new Map<string, number>();
   const server = new McpServer({ name: "project-context-mcp", version: PACKAGE_VERSION }, {
     instructions: "Start with storage_status and project_open once per repository connection. Reuse the project ID. " +
-      "Use project_context for task context, project_find_files for ranked paths and project_search for excerpts. " +
+      "Start with project_context format=compact. Read files at returned lines and check warnings. Never slice serialized JSON. " +
+      "Use project_find_files for missing paths and project_search for targeted excerpts. Verify Git state before releases. " +
       "Use task_query to resume existing work. Review memory candidates individually before accepting.",
   });
   const register: McpServer["registerTool"] = (name, config, handler) => {
@@ -63,11 +67,14 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
   register("project_search_enhanced", {
     description:"Hybrid search of active memories and optionally indexed code with a configured embedding plugin. Code requires a local plugin. Remote memory plugins may receive the query. Falls back to lexical search.",outputSchema,
     inputSchema:{projectId:z.string(),query:z.string().max(8000),limit:z.number().int().min(1).max(100).default(20)},
-  },({projectId,query,limit})=>withApp(async app=>{await app.watchFlush(projectId);return searchWithEmbeddings(app,projectId,query,limit);}));
+  },({projectId,query,limit})=>withApp(async app=>{await app.ensureProjectReady(projectId);return searchWithEmbeddings(app,projectId,query,limit);}));
   register("project_definition", {
     description:"Use a CLI-configured trusted local LSP server to find definitions within indexed project files. Coordinates are zero-based UTF-16.",outputSchema,
     inputSchema:{projectId:z.string(),path:z.string().min(1).max(2000),line:z.number().int().min(0),character:z.number().int().min(0)},
-  },({projectId,path,line,character})=>withApp(app=>lspDefinition(app,projectId,path,line,character)));
+  },({projectId,path,line,character})=>withApp(async app=>{
+    await app.ensureProjectReady(projectId);
+    return lspDefinition(app,projectId,path,line,character);
+  }));
 
   register("storage_status", {
     description: "Check whether persistent Project Context storage has been configured.",
@@ -86,14 +93,14 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
   });
 
   register("project_open", {
-    description: "Open a project, synchronize its index, and start managed process-lifetime change tracking.",
+    description: "Open and track a repository. fresh synchronizes by default, auto reuses recent tracking, fast schedules refresh with a clean baseline, verify checks file contents.",
     outputSchema,
-    inputSchema: { root: z.string().min(1) },
+    inputSchema: { root: z.string().min(1), mode: z.enum(['fresh','auto','fast','verify']).default('fresh') },
     annotations: { idempotentHint: true },
-  }, ({ root }, extra) => withApp(async (app) => {
+  }, ({ root, mode }, extra) => withApp(async (app) => {
     const project = await app.openProject(root);
     try {
-      const managedIndex = await app.index(project.id, {
+      const preparation = await app.prepareProject(project.id, mode, {
         signal: extra.signal,
         ...((extra._meta?.progressToken !== undefined) ? {
           onProgress: (progress) => extra.sendNotification({
@@ -106,8 +113,7 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
           }),
         } : {}),
       });
-      const watch = app.watchStart(project.id, DEFAULT_WATCH_DEBOUNCE_MS, false);
-      return { ...project, managedIndex, watch, ...inboxHint(app, project.id) };
+      return { ...project, ...preparation, ...inboxHint(app, project.id) };
     } catch (error) {
       // An outdated process keeps serving reads from the existing index; only indexing pauses.
       if (!isOutdatedProcessError(error)) throw error;
@@ -280,7 +286,7 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId, query, limit }) => withApp(async (app) => {
-    await app.watchFlush(projectId);
+    await app.ensureProjectReady(projectId);
     return app.findFiles(projectId, query, limit, await semanticCodeHits(app, projectId, query));
   }));
 
@@ -294,21 +300,28 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId, query, limit }) => withApp(async (app) => {
-    await app.watchFlush(projectId);
+    await app.ensureProjectReady(projectId);
     return app.search(projectId, query, limit);
   }));
 
   register("project_context", {
-    description: "Start a task with budgeted context from scoped memories, checkpoints, ranked files and code relationships. Supply the full task description.",
+    description: "Start with format=compact for ranked paths, lines, warnings and scoped evidence. Optional relatedProjectIds and intent select compact mode. Default full preserves the original schema.",
     outputSchema,
     inputSchema: {
       projectId: z.string().min(1),
       task: z.string().min(1),
+      format: z.enum(['compact','full']).optional(),
+      relatedProjectIds: z.array(z.string().min(1)).max(3).default([]),
+      intent: z.enum(intents).default('auto'),
       budgetTokens: z.number().int().min(500).max(100_000).default(DEFAULT_CONTEXT_BUDGET_TOKENS),
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, ({ projectId, task, budgetTokens }) => withApp(async (app) => {
-    await app.watchFlush(projectId);
+  }, ({ projectId, task, budgetTokens, format, relatedProjectIds, intent }) => withApp(async (app) => {
+    if (format === 'compact' || relatedProjectIds.length || intent !== 'auto') {
+      if (format === 'full') throw new Error('Related projects and explicit intent require compact format.');
+      return compactContext(app, [projectId,...relatedProjectIds], task, budgetTokens, intent, recent);
+    }
+    await app.ensureProjectReady(projectId);
     return app.context(projectId, task, budgetTokens, await semanticCodeHits(app, projectId, task));
   }));
 
@@ -525,7 +538,7 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
   }, ({ projectId, ...input }) => withApp(app => app.resolveTaskInstruction(projectId, input)));
 
   register("task_list", {
-    description: "List persistent tasks for a project by status.",
+    description: "List tasks and activity including delivery and idle hints. A launch receipt does not establish liveness.",
     outputSchema,
     inputSchema: {
       projectId: z.string().min(1),
@@ -533,14 +546,17 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
       limit: z.number().int().min(1).max(100).default(20),
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, ({ projectId, status, limit }) => withApp((app) => app.tasks(projectId, status, limit)));
+  }, ({ projectId, status, limit }) => withApp((app) => withTaskActivity(app, app.tasks(projectId, status, limit), projectId)));
 
   register("task_query", {
-    description: "Page through tasks in one or all projects. Stage filters only unfinished tasks; missing legacy stages match untriaged. Returns project provenance and partial-read warnings; archived projects are excluded by default.",
+    description: "Page through tasks with activity, delivery, session and idle hints. Stage filters only unfinished tasks; missing legacy stages match untriaged. Returns project provenance and partial-read warnings; archived projects are excluded by default.",
     outputSchema,
     inputSchema: taskQuerySchema.shape,
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, (input) => withApp((app) => app.queryTasks(input)));
+  }, (input) => withApp((app) => {
+    const page = app.queryTasks(input);
+    return { ...page, items: withTaskActivity(app, page.items) };
+  }));
 
   register("task_history", {
     description: "Read task snapshots newest first with pagination. The newest event sequence is expectedRevision for reopen/complete/cancel. Legacy migration snapshots do not reconstruct earlier history.",
@@ -772,11 +788,24 @@ async function withApp(callback: (app: ProjectContextApp) => unknown | Promise<u
   }
 }
 
+function contextPreview(value: unknown) {
+  if (!isRecord(value) || !isRecord(value.budget) || !Array.isArray(value.warnings)) return;
+  const files = Array.isArray(value.files) ? value.files : Array.isArray(value.relevant)
+    ? value.relevant.filter(h => h.kind !== 'memory').map(h => ({path:h.source,line:h.startLine})) : [];
+  const summary = { structuredContentAvailable:true, files:[] as unknown[], warnings:value.warningCount ?? value.warnings.length,
+    truncated:value.budget.truncated, next:value.next ?? 'Read structuredContent.result' };
+  for (const file of files.slice(0,4)) {
+    summary.files.push(file);
+    if (JSON.stringify(summary).length > 500) summary.files.pop();
+  }
+  return JSON.stringify(summary);
+}
+
 function response(value: unknown) {
   const serialized = JSON.stringify(value, null, 2) ?? String(value);
   const text = serialized.length <= MAX_TEXT_CONTENT_CHARS
     ? serialized
-    : JSON.stringify({
+    : contextPreview(value) ?? JSON.stringify({
       notice: "Large result omitted from text content to avoid duplicating structured data in the client context.",
       structuredContentAvailable: true,
       sizeChars: serialized.length,

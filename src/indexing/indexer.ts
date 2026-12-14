@@ -1,4 +1,5 @@
 import { readFile, readdir, stat } from "node:fs/promises";
+import { isUtf8 } from "node:buffer";
 import { join, relative, sep } from "node:path";
 import type { Ignore } from "ignore";
 import type { SqliteDatabase } from "../storage/database.js";
@@ -38,6 +39,7 @@ const FTS_REMOVAL_BATCH_SIZE = 500;
 // overwrites the mark with the real outcome.
 const STALE_RUNNING_RUN_MS = 24 * 60 * 60 * 1000;
 const ANALYZER_VERSIONS_KEY = "code_analyzer_versions";
+const DEFERRED_SOURCES_KEY = "index_deferred_sources";
 // Unchanged size and modification time let a run skip reading a file. Every file is still
 // re-read when the content rules change or the last full read is older than this interval.
 const CONTENT_VERIFICATION_KEY = "content_verification";
@@ -52,13 +54,32 @@ const RACY_WINDOW_MS = 2_000;
 const NGRAM_CONVERSION_SPACE_RATIO = 0.25;
 const NGRAM_CONVERSION_SPACE_FLOOR_BYTES = 64 * 1024 * 1024;
 
+export interface IndexMetrics {
+  read: number;
+  analyzed: number;
+  reused: number;
+  invalidPaths: number;
+  deferred: number;
+  analysisRefreshes: number;
+  contentVerification: boolean;
+  scanMs: number;
+  readMs: number;
+  analysisMs: number;
+  writeMs: number;
+  cleanupMs: number;
+  searchMs: number;
+  relationsMs: number;
+  totalMs: number;
+}
+
 export interface IndexResult {
   runId: string;
   scanned: number;
   indexed: number;
   skipped: number;
   removed: number;
-  errors: Array<{ path: string; message: string }>;
+  errors: Array<{ path: string; message: string; kind?: "path-encoding" | "file-processing" | "cancelled" | "index" }>;
+  metrics?: IndexMetrics;
   visited: number;
   prunedDirectories: number;
 }
@@ -74,6 +95,7 @@ export interface IndexProgress {
 }
 
 export interface IndexOptions {
+  verifyContent?: boolean;
   signal?: AbortSignal;
   onProgress?: (progress: IndexProgress) => void | Promise<void>;
   /** Run ID chosen by the caller, e.g. to record it in the index lease. */
@@ -89,6 +111,34 @@ interface SourceRow {
   size_bytes: number;
   modified_ms: number;
   indexed_at: string;
+}
+
+// Only exceptions need per-file state. Other files inherit the committed global
+// markers. Unknown metadata must never make a previously hidden row look fresh.
+function deferredSources(db: SqliteDatabase, rows: SourceRow[]): Set<string> {
+  const raw = db.prepare("SELECT value FROM metadata WHERE key = ?").pluck().get(DEFERRED_SOURCES_KEY);
+  if (raw === undefined) return new Set();
+  try {
+    const ids: unknown = JSON.parse(String(raw));
+    if (Array.isArray(ids) && ids.every(id => typeof id === "string")) return new Set(ids);
+  } catch { /* conservative fallback */ }
+  return new Set(rows.map(row => row.id));
+}
+
+interface UnreadableEntries {
+  fileParents: Set<string>;
+  directoryParents: Set<string>;
+}
+
+function possiblyHidden(path: string, unknown: UnreadableEntries): boolean {
+  const parts = path.split("/");
+  parts.pop();
+  if (unknown.fileParents.has(parts.join("/"))) return true;
+  while (parts.length) {
+    parts.pop();
+    if (unknown.directoryParents.has(parts.join("/"))) return true;
+  }
+  return false;
 }
 
 function unchangedOnDisk(row: SourceRow, info: { size: number; mtimeMs: number }): boolean {
@@ -140,6 +190,7 @@ export async function indexProject(
   project: ProjectRecord,
   options: IndexOptions = {},
 ): Promise<IndexResult> {
+  const start = performance.now();
   const runId = options.runId ?? createId("idx");
   const startedAt = nowIso();
   const interruptedRuns = markInterruptedRuns(db, startedAt);
@@ -149,7 +200,18 @@ export async function indexProject(
   log.record("开始索引项目，读取忽略规则并扫描文件。");
   if (interruptedRuns > 0) log.record(`已将 ${interruptedRuns} 条超过 24 小时仍未结束的索引记录标记为失败。`, undefined, "warn");
 
+  const metrics: IndexMetrics = {
+    read: 0, analyzed: 0, reused: 0, invalidPaths: 0, deferred: 0, analysisRefreshes: 0, contentVerification: false,
+    scanMs: 0, readMs: 0, analysisMs: 0, writeMs: 0, cleanupMs: 0, searchMs: 0, relationsMs: 0, totalMs: 0,
+  };
+  const analyze = (path: string, content: string) => {
+    const before = performance.now();
+    metrics.analyzed++;
+    try { return analyzeCode(path, content); }
+    finally { metrics.analysisMs += performance.now() - before; }
+  };
   const result: IndexResult = {
+    metrics,
     runId, scanned: 0, indexed: 0, skipped: 0, removed: 0, errors: [], visited: 0, prunedDirectories: 0,
   };
   const contentProtection: ContentProtectionReport = {
@@ -159,15 +221,22 @@ export async function indexProject(
     const staleLanguages = staleAnalysisLanguages(db);
     const matcher = projectIgnoreMatcher(project.rootPath);
 
-    const verifyContent = contentVerificationDue(db, startedAt);
-    if (verifyContent) log.record("本次读取全部文件核对内容：内容规则已变化，或距上次全量核对超过 24 小时。");
+    const verifyContent = options.verifyContent === true || contentVerificationDue(db, startedAt);
+    metrics.contentVerification = verifyContent;
+    if (verifyContent) log.record(options.verifyContent
+      ? "调用方要求读取全部文件核对内容。"
+      : "本次读取全部文件核对内容：内容规则已变化，或距上次全量核对超过 24 小时。");
     // Re-read files whose redactions the protection report lists, so the rebuilt report stays complete.
     const redactedPaths = new Set(readContentProtection(db)?.redacted.map((item) => item.path));
     const existingRows = db.prepare("SELECT id, path, content_hash, size_bytes, modified_ms, indexed_at FROM sources").all() as SourceRow[];
     const existingByPath = new Map(existingRows.map((row) => [row.path, row]));
     const seen = new Set<string>();
+    const deferred = deferredSources(db, existingRows);
+    const retry = new Set<string>();
+    const unknown: UnreadableEntries = { fileParents: new Set(), directoryParents: new Set() };
 
-    for await (const absolutePath of walk(project.rootPath, matcher, result, options)) {
+    const scanStart = performance.now();
+    for await (const absolutePath of walk(project.rootPath, matcher, result, options, unknown)) {
       throwIfCancelled(options.signal);
       const relativePath = relative(project.rootPath, absolutePath).split(sep).join("/");
       if (matcher.ignores(relativePath)) continue;
@@ -192,14 +261,19 @@ export async function indexProject(
         const existing = existingByPath.get(relativePath);
         const fullIndex = !isLowRelevanceSourcePath(relativePath);
         const language = fullIndex ? analysisLanguage(relativePath) : null;
-        const refreshAnalysis = language !== null && staleLanguages.has(language);
-        if (existing && !verifyContent && !refreshAnalysis && unchangedOnDisk(existing, info)
+        const recovering = existing && deferred.has(existing.id);
+        const refreshAnalysis = language !== null && (recovering || staleLanguages.has(language));
+        if (existing && !recovering && !verifyContent && !refreshAnalysis && unchangedOnDisk(existing, info)
           && !redactedPaths.has(safeReportPath(relativePath))) {
+          metrics.reused++;
           result.skipped += 1;
           log.record("文件未修改，复用已有索引。", relativePath);
           continue;
         }
+        const readStart = performance.now();
         const buffer = await readFile(absolutePath);
+        metrics.read++;
+        metrics.readMs += performance.now() - readStart;
         if (buffer.includes(0)) {
           if (existingByPath.has(relativePath)) deleteSource(db, existingByPath.get(relativePath)!.id);
           result.skipped += 1;
@@ -232,18 +306,25 @@ export async function indexProject(
         if (existing?.content_hash === contentHash && !tierChanged) {
           if (refreshAnalysis) {
             // Text indexes still match the content; only extraction rules changed.
-            replaceCodeAnalysis(db, existing.id, relativePath, info, analyzeCode(relativePath, content));
+            const analysis = analyze(relativePath, content);
+            const writeStart = performance.now();
+            replaceCodeAnalysis(db, existing.id, relativePath, info, analysis);
+            metrics.writeMs += performance.now() - writeStart;
+            metrics.analysisRefreshes++;
             result.indexed += 1;
             log.record("解析规则已更新，重新提取代码结构。", relativePath);
             await reportProgress(options, result, "indexing", relativePath);
           } else {
             // Touched or racy files: remember the confirmed state so later runs can skip reading them.
             if (!unchangedOnDisk(existing, info)) recordFileState(db, existing.id, info);
+            metrics.reused++;
             result.skipped += 1;
             log.record("内容未变化，复用已有索引。", relativePath);
           }
           continue;
         }
+        const analysis = fullIndex ? analyze(relativePath, content) : null;
+        const writeStart = performance.now();
         replaceSource(db, {
           sourceId: existing?.id ?? `src_${sha256(relativePath).slice(0, 24)}`,
           relativePath,
@@ -251,23 +332,38 @@ export async function indexProject(
           contentHash,
           sizeBytes: info.size,
           modifiedMs: info.mtimeMs,
-          analysis: fullIndex ? analyzeCode(relativePath, content) : null,
+          analysis,
           fullIndex,
         });
+        metrics.writeMs += performance.now() - writeStart;
         result.indexed += 1;
         log.record("已更新文件索引。", relativePath);
         await reportProgress(options, result, "indexing", relativePath);
       } catch (error) {
-        result.errors.push({ path: relativePath, message: error instanceof Error ? error.message : String(error) });
+        if (error instanceof Error && error.name === "AbortError") throw error;
+        const failed = existingByPath.get(relativePath);
+        if (failed) retry.add(failed.id);
+        result.errors.push({ kind: "file-processing", path: safeReportPath(relativePath), message: error instanceof Error ? error.message : String(error) });
         contentProtection.skipped.push({ path: safeReportPath(relativePath), reason: "file-processing-error" });
         log.record("文件处理失败，详情见错误记录。", relativePath, "error");
       }
     }
 
+    metrics.scanMs = performance.now() - scanStart;
+    metrics.invalidPaths = result.errors.filter(e => e.kind === "path-encoding").length;
     await reportProgress(options, result, "finalizing");
+    throwIfCancelled(options.signal);
+    const cleanupStart = performance.now();
     log.record("文件扫描结束，开始清理失效索引并更新搜索索引。");
     log.flush();
-    const missingRows = existingRows.filter((row) => !seen.has(row.path));
+    const missingRows = existingRows.filter(row => {
+      if (seen.has(row.path)) return false;
+      if (!metrics.invalidPaths || matcher.ignores(row.path) || isSensitivePath(row.path)
+          || !isCandidateTextFile(row.path) || !possiblyHidden(row.path, unknown)) return true;
+      retry.add(row.id);
+      return false;
+    });
+    metrics.deferred = retry.size;
     const removeBatch = db.transaction((rows: SourceRow[]) => deleteSources(db, rows.map((row) => row.id), false));
     for (let offset = 0; offset < missingRows.length; offset += SOURCE_REMOVAL_BATCH_SIZE) {
       const batch = missingRows.slice(offset, offset + SOURCE_REMOVAL_BATCH_SIZE);
@@ -284,6 +380,8 @@ export async function indexProject(
       await removeOrphanedFtsRows(db, "symbols_fts", "symbol_id", "symbols", result, options);
     }
 
+    metrics.cleanupMs = performance.now() - cleanupStart;
+    const searchStart = performance.now();
     const searchIndexBatches = {
       ...(options.signal ? { signal: options.signal } : {}),
       onBatch: () => reportProgress(options, result, "finalizing", "search index"),
@@ -311,11 +409,24 @@ export async function indexProject(
       }
     }
     await rebuildNgramIndexIfNeeded(db, searchIndexBatches);
+    metrics.searchMs = performance.now() - searchStart;
+    const relationsStart = performance.now();
     await rebuildRelationTargets(db, result.indexed > 0 || result.removed > 0, {
       ...(options.signal ? { signal: options.signal } : {}),
       onBatch: () => reportProgress(options, result, "finalizing", "relation targets"),
     });
-    if (result.errors.length === 0) {
+    metrics.relationsMs = performance.now() - relationsStart;
+    throwIfCancelled(options.signal);
+    // Advance the global checkpoints and their exceptions together. A real
+    // processing failure must keep the previous verification/version markers.
+    db.transaction(() => {
+      if (retry.size) {
+        db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)")
+          .run(DEFERRED_SOURCES_KEY, JSON.stringify([...retry]));
+      } else if (deferred.size) {
+        db.prepare("DELETE FROM metadata WHERE key = ?").run(DEFERRED_SOURCES_KEY);
+      }
+      if (result.errors.length !== metrics.invalidPaths) return;
       db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES ('code_analysis_version', ?)")
         .run(CODE_ANALYSIS_VERSION);
       db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)")
@@ -324,19 +435,25 @@ export async function indexProject(
         db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)")
           .run(CONTENT_VERIFICATION_KEY, JSON.stringify({ fingerprint: CONTENT_FINGERPRINT, verifiedAt: startedAt }));
       }
-    }
+    }).immediate();
 
     contentProtection.completed = result.errors.length === 0;
     contentProtection.checkedAt = nowIso();
     saveContentProtection(db, contentProtection);
     finishRun(db, result, "completed");
+    metrics.totalMs = performance.now() - start;
+    log.setMetrics(metrics);
     log.record(`索引完成：扫描 ${result.scanned}，更新 ${result.indexed}，跳过 ${result.skipped}，移除索引 ${result.removed}，错误 ${result.errors.length}。`, undefined, result.errors.length ? "warn" : "info", true);
     return result;
   } catch (error) {
-    result.errors.push({ path: "<index>", message: error instanceof Error ? error.message : String(error) });
+    result.errors.push({ kind: error instanceof Error && error.name === "AbortError" ? "cancelled" : "index",
+      path: "<index>", message: error instanceof Error ? error.message : String(error) });
     contentProtection.checkedAt = nowIso();
     saveContentProtection(db, contentProtection);
     finishRun(db, result, "failed");
+    metrics.totalMs = performance.now() - start;
+    metrics.invalidPaths = result.errors.filter(e => e.kind === "path-encoding").length;
+    log.setMetrics(metrics);
     log.record(error instanceof Error && error.name === "AbortError" ? "索引已取消，已保存当前进度和错误记录。" : "索引失败，详情见错误记录。", undefined, "error", true);
     if (error instanceof Error && error.name === "AbortError") {
       throw new ProjectContextError("INDEX_CANCELLED", error.message);
@@ -580,21 +697,31 @@ async function* walk(
   matcher: Ignore,
   result: IndexResult,
   options: IndexOptions,
+  unknown: UnreadableEntries,
   relativeDirectory = "",
 ): AsyncGenerator<string> {
   throwIfCancelled(options.signal);
-  const entries = await readdir(root, { withFileTypes: true });
+  // Decode only lossless names. An invalid byte and a literal U+FFFD may
+  // coexist in one directory, so looking for the replacement character fails.
+  const entries = await readdir(root, { withFileTypes: true, encoding: "buffer" });
   for (const entry of entries) {
     throwIfCancelled(options.signal);
-    const path = join(root, entry.name);
-    const relativePath = [relativeDirectory, entry.name].filter(Boolean).join("/");
     if (entry.isSymbolicLink()) continue;
+    if (!isUtf8(entry.name)) {
+      (entry.isDirectory() ? unknown.directoryParents : unknown.fileParents).add(relativeDirectory);
+      const path = safeReportPath([relativeDirectory, "<non-UTF8>"].filter(Boolean).join("/"));
+      result.errors.push({ kind: "path-encoding", path, message: entry.isDirectory() ? "非 UTF-8 目录名，跳过目录。" : "非 UTF-8 文件名，跳过文件。" });
+      continue;
+    }
+    const name = entry.name.toString("utf8");
+    const path = join(root, name);
+    const relativePath = [relativeDirectory, name].filter(Boolean).join("/");
     if (entry.isDirectory()) {
       if (matcher.ignores(`${relativePath}/`)) {
         result.prunedDirectories += 1;
         continue;
       }
-      yield* walk(path, matcher, result, options, relativePath);
+      yield* walk(path, matcher, result, options, unknown, relativePath);
     } else if (entry.isFile()) {
       result.visited += 1;
       if (result.visited % 100 === 0) await reportProgress(options, result, "walking", relativePath);

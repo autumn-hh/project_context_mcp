@@ -22,6 +22,8 @@ interface WatchEntry extends ProjectWatchStatus {
   timer: NodeJS.Timeout | null;
   dirty: boolean;
   run: Promise<void> | null;
+  controller: AbortController;
+  reconcile: boolean;
   matcher: Ignore;
   changeVersion: number;
   indexedVersion: number;
@@ -31,14 +33,15 @@ export class ProjectWatchService {
   private readonly entries = new Map<string, WatchEntry>();
 
   /** `changedAt` is the latest file event this run must cover, or null for an initial index. */
-  constructor(private readonly runIndex: (projectId: string, changedAt: string | null) => Promise<unknown>) {}
+  constructor(private readonly runIndex: (projectId: string, changedAt: string | null, signal: AbortSignal) => Promise<unknown>) {}
 
   start(projectId: string, rootPath: string, debounceMs = DEFAULT_WATCH_DEBOUNCE_MS, initialIndex = true): ProjectWatchStatus {
     if (!Number.isInteger(debounceMs) || debounceMs < 100 || debounceMs > 60_000) {
       throw new ProjectContextError("INVALID_WATCH_DEBOUNCE", "Watch debounce must be between 100 and 60000 milliseconds.");
     }
     const existing = this.entries.get(projectId);
-    if (existing) return publicStatus(existing);
+    if (existing && existing.rootPath === rootPath && existing.lastError?.code !== "WATCH_ERROR") return publicStatus(existing);
+    if (existing) this.stop(projectId);
 
     let entry: WatchEntry;
     try {
@@ -68,6 +71,8 @@ export class ProjectWatchService {
         timer: null,
         dirty: initialIndex,
         run: null,
+        controller: new AbortController(),
+        reconcile: initialIndex,
         matcher,
         changeVersion: initialIndex ? 1 : 0,
         indexedVersion: 0,
@@ -90,6 +95,7 @@ export class ProjectWatchService {
     const entry = this.entries.get(projectId);
     if (!entry) throw new ProjectContextError("WATCH_NOT_FOUND", `Project is not being watched: ${projectId}`);
     if (entry.timer) clearTimeout(entry.timer);
+    entry.controller.abort();
     entry.watcher.close();
     this.entries.delete(projectId);
     return publicStatus(entry);
@@ -97,6 +103,32 @@ export class ProjectWatchService {
 
   list(): ProjectWatchStatus[] {
     return [...this.entries.values()].map(publicStatus);
+  }
+
+  /** Schedule a disk reconciliation even if no filesystem event has arrived. */
+  refreshSoon(projectId: string): ProjectWatchStatus {
+    const entry = this.entries.get(projectId);
+    if (!entry) throw new ProjectContextError("WATCH_NOT_FOUND", `Project is not being watched: ${projectId}`);
+    if (!entry.run && !entry.reconcile) {
+      entry.changeVersion++;
+      entry.dirty = true;
+      entry.reconcile = true;
+      this.schedule(entry, 0);
+    }
+    return publicStatus(entry);
+  }
+
+  /** Share the watcher's queue with project_open so file events during the scan are not lost. */
+  async refresh<T>(projectId: string, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const entry = this.entries.get(projectId);
+    if (!entry) throw new ProjectContextError("WATCH_NOT_FOUND", `Project is not being watched: ${projectId}`);
+    while (entry.run) await entry.run;
+    if (this.entries.get(projectId) !== entry) throw new ProjectContextError("INDEX_CANCELLED", "Project watcher stopped.");
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = null;
+    let result!: T;
+    await this.flush(entry, async () => { result = await work(entry.controller.signal); });
+    return result;
   }
 
   async flushPending(projectId: string): Promise<ProjectWatchStatus | null> {
@@ -136,19 +168,21 @@ export class ProjectWatchService {
     }, delay);
   }
 
-  private async flush(entry: WatchEntry): Promise<void> {
-    if (!this.entries.has(entry.projectId)) return;
+  private async flush(entry: WatchEntry, foreground?: () => Promise<void>): Promise<void> {
+    if (this.entries.get(entry.projectId) !== entry) return;
     entry.pending = false;
     entry.dirty = false;
     entry.indexing = true;
     const targetVersion = entry.changeVersion;
-    const changedAt = entry.lastEventAt;
+    const changedAt = entry.reconcile ? null : entry.lastEventAt;
     entry.run = (async () => {
       try {
-        await this.runIndex(entry.projectId, changedAt);
+        if (foreground) await foreground();
+        else await this.runIndex(entry.projectId, changedAt, entry.controller.signal);
+        entry.reconcile = false;
         entry.indexedVersion = Math.max(entry.indexedVersion, targetVersion);
         entry.lastIndexAt = new Date().toISOString();
-        entry.lastError = null;
+        if (entry.lastError?.code !== "WATCH_ERROR") entry.lastError = null;
       } catch (error) {
         const code = error instanceof ProjectContextError ? error.code : "INDEX_FAILED";
         entry.lastError = {
@@ -156,12 +190,13 @@ export class ProjectWatchService {
           message: error instanceof Error ? error.message : String(error),
           at: new Date().toISOString(),
         };
+        if (foreground) throw error;
         entry.dirty = true;
       } finally {
         entry.indexing = false;
         entry.run = null;
         entry.dirty ||= entry.indexedVersion < entry.changeVersion;
-        if (entry.dirty && this.entries.has(entry.projectId)) this.schedule(entry, entry.lastError?.code === "INDEX_MIGRATION_RUNNING" ? 2000 : entry.debounceMs);
+        if (entry.dirty && this.entries.get(entry.projectId) === entry) this.schedule(entry, entry.lastError?.code === "INDEX_MIGRATION_RUNNING" ? 2000 : entry.debounceMs);
       }
     })();
     await entry.run;

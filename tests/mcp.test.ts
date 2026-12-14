@@ -8,6 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createMcpServer } from "../src/mcp/server.js";
+import { estimateTokens } from '../src/context/context-service.js';
 import { ProjectContextApp } from "../src/core/app.js";
 
 const execFileAsync = promisify(execFile);
@@ -48,6 +49,80 @@ describe("Project Context MCP", () => {
       else process.env[name] = value;
     }
     await rm(tempRoot, { recursive: true, force: true });
+  });
+
+  it('puts cross-project evidence first and preserves the full context contract', async () => {
+    const server = createMcpServer();
+    const client = new Client({ name: 'compact-test', version: '1' });
+    const [a,b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(b),client.connect(a)]);
+    const ids: string[] = [];
+    try {
+      const task = 'locker deployment';
+      for (const side of ['web','api']) {
+        const root = join(tempRoot,side);
+        await mkdir(root);
+        await writeFile(join(root,side+'-deploy.md'), '# locker deployment guide');
+        ids.push(String(object(await call(client,'project_open',{root})).id));
+      }
+      const projectId = ids[0]!;
+      const taskId = object(await call(client,'task_start',{projectId, goal:'locker release'})).id;
+      const page = object(await call(client,'task_query',{projectId}));
+      expect(object(array(page.items)[0]).activity).toBeDefined();
+      await call(client,'task_checkpoint',{projectId,taskId,summary:'locker rollout',next:[],
+        acceptance:[{criterion:'backup',status:'passed',evidence:'verified'}]});
+      await call(client,'task_complete',{projectId,taskId});
+      const args = {projectId, task, relatedProjectIds:ids, budgetTokens:1200};
+      const result = object(await call(client,'project_context',args));
+      expect(result.projects).toEqual(ids);
+      expect(result.intent).toBe('release');
+      expect(result.evidence).toContainEqual(expect.objectContaining({id:taskId,projectId}));
+      for (const length of [450,650]) for (const side of ['web','api']) {
+        expect(JSON.stringify({result}).slice(0,length)).toContain(side+'-deploy.md');
+      }
+      expect(object(await call(client,'project_context',args)).metrics).toMatchObject({calls:2});
+      const chinese = {...args, task:'物品柜前后端生产更新 部署路径及发布包'};
+      const cn = object(await call(client,'project_context',chinese));
+      expect(cn.intent).toBe('release');
+      expect(array(cn.files).map(f=>object(f).path)).toEqual(['web-deploy.md','api-deploy.md']);
+      expect(cn.evidence).not.toContainEqual(expect.objectContaining({id:taskId}));
+      const resumed = object(await call(client,'project_context',{...args,task:'继续 '+taskId}));
+      expect(resumed.intent).toBe('resume');
+      expect(resumed.evidence).toContainEqual(expect.objectContaining({projectId,id:taskId,summary:'locker rollout'}));
+      const scoped = object(await call(client,'project_context',{...args,task:'排查部署失败'}));
+      expect(scoped.intent).toBe('debug');
+      expect(scoped.evidence).not.toContainEqual(expect.objectContaining({id:taskId}));
+      await writeFile(join(tempRoot,'web','仓库盘点七章操作说明.md'),'仓库盘点');
+      await writeFile(join(tempRoot,'web','teacher-deployment.md'),'部署路径及发布包');
+      await call(client,'project_open',{root:join(tempRoot,'web')});
+      const topical = object(await call(client,'project_context',{
+        projectId,task:'仓库盘点Word七章前后端生产更新 部署路径及发布包',format:'compact',
+      }));
+      expect(object(array(topical.files)[0]).path).toBe('仓库盘点七章操作说明.md');
+      const small = object(await call(client,'project_context',{...args,budgetTokens:500,intent:'impact'}));
+      expect(small.intent).toBe('impact');
+      expect(estimateTokens(JSON.stringify(small))).toBeLessThanOrEqual(500);
+      expect(object(small.budget).usedTokens).toBe(estimateTokens(JSON.stringify(small)));
+      const full = object(await call(client,'project_context',{projectId,task}));
+      expect(full).toHaveProperty('relevant');
+      expect(JSON.stringify(full)).not.toContain('api-deploy.md');
+      await call(client,'project_watch',{action:'stop', projectId});
+      const app = await ProjectContextApp.create();
+      try {
+        const db = app.projects.projectDatabase(projectId);
+        try { db.prepare("UPDATE index_runs SET errors_json = '[{}]' WHERE status='completed'").run(); }
+        finally { db.close(); }
+      } finally { app.close(); }
+      const partial = object(await call(client,'project_context',{projectId,task,format:'compact'}));
+      expect(JSON.stringify(partial.warnings)).toContain('completed with errors');
+      expect(JSON.stringify(partial.warnings)).toContain('Tracking unavailable');
+      await call(client,'project_open',{root:join(tempRoot,'web'),mode:'verify'});
+      expect((await client.callTool({name:'project_context',arguments:{...args,relatedProjectIds:['missing']}})).isError).toBe(true);
+    } finally {
+      for (const projectId of ids) await client.callTool({name:'project_watch',arguments:{action:'stop',projectId}});
+      await client.close();
+      await server.close();
+    }
   });
 
   it("executes all tools and exposes structured outputs, resources, and prompts", async () => {
