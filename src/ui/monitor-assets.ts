@@ -19,6 +19,7 @@ export const MONITOR_HTML = String.raw`
       <div id="mon-message" role="alert" hidden></div>
       <div id="mon-content" hidden>
         <div id="mon-metrics"></div>
+        <div id="mon-session" hidden></div>
         <div class="mon-middle">
           <section class="mon-panel">
             <div class="mon-heading"><h2>调用趋势</h2><span id="mon-peak"></span><span class="mon-key">调用总量</span><span class="mon-key mon-error">失败</span></div>
@@ -85,6 +86,8 @@ export const MONITOR_CSS = String.raw`
 #mon-content,#mon-metrics,.mon-middle,.mon-bottom { display:grid; gap:var(--space); grid-template-columns:minmax(0,1fr); }
 #mon-content,#mon-message { margin:var(--space) 0; }
 #mon-metrics { grid-template-columns:repeat(5,minmax(0,1fr)); }
+#mon-session:not([hidden]) { display:flex; align-items:baseline; flex-wrap:wrap; gap:.35em 1.25em; min-width:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+#mon-session strong { color:var(--accent); }
 .mon-middle { grid-template-columns:minmax(0,2.15fr) minmax(350px,1fr); }
 .mon-bottom { grid-template-columns:minmax(0,4fr) minmax(0,6fr); }
 .mon-panel,#mon-message,.mon-tips { min-width:0; padding:var(--space) 1.2em; border-radius:12px; border:1px solid var(--line); background:var(--surface); overflow-wrap:anywhere; }
@@ -220,8 +223,26 @@ export const MONITOR_JS = String.raw`
       if (!request.signal.aborted && mon("auto").checked) monitorTimer = setTimeout(refreshMonitor, 15000);
     }
   }
+  function renderSession(sample) {
+    var host = mon("session");
+    host.hidden = !sample;
+    host.replaceChildren();
+    if (!sample) return;
+    var project = projectById(sample.projectId);
+    var source = sample.source === "codex" ? "Codex" : "客户端";
+    var ratio = (100 * sample.remainingTokens / sample.windowTokens).toFixed(1);
+    var fmt = function (n) { return n == null ? "—" : n.toLocaleString(); };
+    host.append(
+      element("strong", "", "最近精简组装 · 预计剩余 " + ratio + "%"),
+      element("span", "", "窗口 " + fmt(sample.windowTokens) + " · 已用 " + fmt(sample.usedTokens) + " · 剩余 " + fmt(sample.remainingTokens)),
+      element("span", "", "上限 " + fmt(sample.originalLimit) + " → " + fmt(sample.adjustedLimit) + " · 分配 " + fmt(sample.requestedTokens) + " · 组装约 " + fmt(sample.tokens) + " Token"),
+      element("small", "", (project ? project.name : sample.projectId || "全局") + " · " + source + " 采样于 " + formatDate(sample.sampledAt) +
+        (sample.compactions == null ? "" : " · 近期观测到压缩 " + sample.compactions + " 次"))
+    );
+  }
   function renderMonitor(data) {
     var s = data.summary;
+    renderSession(data.session);
     function rate(count, total) { return total ? (count * 100 / total).toFixed(1) + "%" : "—"; }
     function metric(label, value, detail, measure, unit, limit) {
       var card = element("div", "mon-metric");
@@ -265,7 +286,7 @@ export const MONITOR_JS = String.raw`
     ring.style.background = "conic-gradient(" + stops.join(",") + ")";
     mon("mix").replaceChildren(ring, legend);
     mon("count").textContent = "最新 " + data.recent.length + " 条";
-    mon("advice").replaceChildren(...monitorTips(s).map(function (tip) { return element("li", "", tip); }));
+    mon("advice").replaceChildren(...monitorTips(s,data.quality).map(function (tip) { return element("li", "", tip); }));
     monitorTools = data.tools;
     renderToolRanking();
     monitorTable("recent", ["时间", "项目", "工具", "状态", "耗时 (ms)", "返回条数", "估算 Token", "标记"], data.recent.map(function (r) {
@@ -278,10 +299,15 @@ export const MONITOR_JS = String.raw`
       if (item.omittedFiles != null) row.cells[7].title = "遗漏文件 " + item.omittedFiles + "、警告 " + item.omittedWarnings + "、证据 " + item.omittedEvidence + "，缩短预览 " + item.shortened;
     });
   }
-  function monitorTips(s) {
+  function monitorTips(s,q) {
     var tips = [];
+    function fraction(n,d) { return (100*n/d).toFixed(1) + "%（" + n + "/" + d + "）"; }
+    if (q && q.first) tips.push("精简首查无遗漏且未缩短 " + fraction(q.complete,q.first) + "，同项目同参请求间隔超过 5 分钟视为首查。");
+    if (q && q.observedTruncated) tips.push("首查截断后 5 分钟内同参复查 " + fraction(q.rechecked,q.observedTruncated) + "，仅统计已观察满 5 分钟的首查。");
+    if (q && q.sameContexts) tips.push("同结果上下文复查 " + q.sameContexts + " 次，若全部复用，最多可省约 " + q.sameTokens.toLocaleString() + " Token。");
     if (s.failed) tips.push("查看最近调用的失败时间和工具名，对照客户端报错定位原因。");
-    if (s.repeats) tips.push("重复检索中结果相同 " + s.same + " 次，变化 " + s.changed + " 次，未知 " + s.unknown + " 次。");
+    if (s.repeats) tips.push("重复检索中结果相同 " + s.same + " 次，变化 " + s.changed + " 次，未知 " + s.unknown + " 次。" +
+      (s.queries ? "同结果复查占全部检索 " + fraction(s.same,s.queries) + "。" : ""));
     if (s.empty) tips.push("遇到空结果时，核对项目范围并尝试精确的文件名或符号。");
     if (s.detailed) tips.push(s.detailed + " 次精简明细中，遗漏文件 " + s.omittedFiles + " 条、警告 " + s.omittedWarnings + " 条、证据 " + s.omittedEvidence + " 条，缩短预览 " + s.shortened + " 条。");
     if (s.omittedWarnings) tips.push("部分警告未返回，请提高上下文预算后复核。");

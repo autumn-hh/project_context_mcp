@@ -1,4 +1,8 @@
 import { createHash } from 'node:crypto';
+import { sessionLimit, type WindowSample } from './session-window.js';
+import { historyBoost } from '../monitor/history.js';
+import { getTask } from '../tasks/task-service.js';
+import { ProjectContextError } from '../shared/errors.js';
 import type { ProjectContextApp } from '../core/app.js';
 import { loadGlobalConfig } from '../config/paths.js';
 import { authorizeExistingPath } from '../security/path-policy.js';
@@ -32,7 +36,7 @@ function rankReleaseFiles(files: ReturnType<typeof collectProjectContext>['files
   files.sort((a,b) => scores.get(b.path)! - scores.get(a.path)!);
 }
 type Item = { projectId: string; [key: string]: unknown };
-type Group = Record<'files'|'warnings'|'evidence', Item[]> & { notes?: Set<Item> };
+type Group = Record<'files'|'warnings'|'evidence', Item[]> & { notes?: Set<Item>; rules?: Set<Item> };
 
 function completedEvidence(db: SqliteDatabase, projectId: string, task: string, terms: string[], intent: string) {
   if (intent !== 'resume' && intent !== 'release') return [];
@@ -52,13 +56,13 @@ function completedEvidence(db: SqliteDatabase, projectId: string, task: string, 
 }
 
 export async function compactContext(app: ProjectContextApp, ids: string[], task: string, requestedTokens: number | undefined,
-  mode: typeof intents[number], recent: Map<string, number>) {
+  mode: typeof intents[number], recent: Map<string, number>, usage?: WindowSample, bookmark?: string) {
   const start = performance.now();
   const detected = analyzeQuery(task).intent;
   const intent = mode !== 'auto' ? mode : resume.test(task) ? 'resume'
     : detected === 'debug' || detected === 'impact' ? detected : release.test(task) ? 'release' : detected;
   const projects = [...new Set(ids)].map(id => app.projects.get(id));
-  const { allowedProjectRoots } = await loadGlobalConfig();
+  const { allowedProjectRoots, storageRoot } = await loadGlobalConfig();
   for (const project of projects) {
     if (project.archivedAt) throw new Error('Archived project: ' + project.id);
     await authorizeExistingPath(project.rootPath, allowedProjectRoots, 'PROJECT_ROOT_NOT_AUTHORIZED', 'Project root');
@@ -77,8 +81,22 @@ export async function compactContext(app: ProjectContextApp, ids: string[], task
       if (!watch || watch.lastError) c.warnings.unshift('Tracking unavailable or degraded. Verify index freshness with project_open.');
       if (intent === 'release') rankReleaseFiles(files,task);
       const history = completedEvidence(db, projectId, task, terms, intent);
-      const active = c.activeTasks.filter(t => task.includes(t.id) || taskOverlap(terms,t.goal) > 0)
-        .map(t => ({projectId, kind:'active', id:t.id, goal:preview(t.goal), stage:t.checkpoint.stage}));
+      const explicit = task.match(/task_[a-z0-9]+/giu)?.slice(0,8);
+      const generic = intent === 'resume' && /^(?:继续|恢复|继续昨天的任务|继续任务|恢复任务|resume|continue)(?:一下)?[。！!]?$/iu.test(task.trim());
+      const selected = explicit ?? (generic && projectId === ids[0] && bookmark ? [bookmark] : []);
+      const eligible = (id:string) => db.prepare("SELECT 1 FROM tasks WHERE id=? AND status='in_progress' AND json_extract(checkpoint_json,'$.stage') IN ('executing','acceptance')").get(id);
+      let tasks = selected.filter(eligible).map(id=>getTask(db,id));
+      if (!tasks.length && !explicit) {
+        tasks = generic ? (db.prepare("SELECT id FROM tasks WHERE status='in_progress' AND json_extract(checkpoint_json,'$.stage') IN ('executing','acceptance') ORDER BY updated_at DESC,id LIMIT 3").pluck().all() as string[]).map(id=>getTask(db,id))
+          : c.activeTasks.filter(t => taskOverlap(terms,t.goal) > 0 && (intent !== 'resume' || eligible(t.id)));
+      }
+      const active = tasks.map(({id,goal,checkpoint:p}) => ({projectId, kind:'active', id, goal:preview(goal), stage:p.stage,
+        ...((intent === 'resume' || (usage && usage.usedTokens > usage.windowTokens*.95)) && p.summary ? {summary:preview(p.summary)} : {}),
+        ...(intent === 'resume' && !(usage && usage.usedTokens > usage.windowTokens*.95) ? {
+          next:p.next.slice(0,2).map(x=>preview(x)), blockers:p.blockers.slice(0,2).map(x=>preview(x)),
+          changedFiles:p.changedFiles.slice(0,3).map(x=>preview(x)),
+          verification:p.verification.slice(-2).map(v=>({command:preview(v.command),status:preview(v.status)})),
+        } : {})}));
       const relations = c.codeRelations.map(r => ({projectId, kind:'relation', ...r}));
       const personal = c.userMemories.filter(m => !seen.has(m.id) && seen.add(m.id));
       const rules = [...c.constraints,...personal]
@@ -86,10 +104,11 @@ export async function compactContext(app: ProjectContextApp, ids: string[], task
       const notes = [...c.decisions,...c.lessons,...c.relevant.filter(h => h.kind === 'memory')]
         .map(m => ({projectId, kind:'type' in m ? m.type : m.memoryType, id:m.id, preview:preview(m.content)}));
       groups.push({
+        rules: new Set(rules),
         notes: new Set(notes),
         files: files.map(f => ({projectId, path:f.path, line:f.hits[0]?.startLine ?? null})),
         warnings: c.warnings.map(message => ({projectId,message:preview(message)})),
-        evidence: [...rules.slice(0,2), ...history, ...rules.slice(2),
+        evidence: intent === 'resume' ? [...rules.slice(0,2),...active,...history,...rules.slice(2),...notes,...relations] : [...rules.slice(0,2), ...history, ...rules.slice(2),
           ...(intent === 'impact' || intent === 'debug' ? [...relations,...active,...notes] : [...active,...notes,...relations])],
       });
     } finally { db.close(); }
@@ -99,38 +118,45 @@ export async function compactContext(app: ProjectContextApp, ids: string[], task
   recent.delete(key);
   recent.set(key,calls);
   if (recent.size > 128) recent.delete(recent.keys().next().value!);
-  return packCompact(groups, projects.map(p=>p.id), intent, requestedTokens, calls, start);
+  const boost = requestedTokens === undefined && projects.length === 1 && usage && usage.usedTokens <= usage.windowTokens*.6
+    && usage.windowTokens-usage.usedTokens >= 6500 + Math.min(2048,Math.ceil(usage.windowTokens*.05))
+    ? historyBoost(storageRoot,projects[0]!.id,intent) : 0;
+  return packCompact(groups, projects.map(p=>p.id), intent, requestedTokens, calls, start, usage, boost);
 }
 
 // Keep the first edge in its original shape. Additional [target, line] pairs
 // inherit only projectId, source, from and type from that edge.
 export function packCompact(groups: Group[], projects: string[], intent: string, explicitTokens?: number,
-  calls = 1, start = performance.now()) {
+  calls = 1, start = performance.now(), usage?: WindowSample, boost = 0) {
   const automatic = explicitTokens === undefined;
   // Single-project ceilings depend on intent. Only repositories with hits add headroom.
   const base = intent === 'locate' ? 3000 : ['explain','modify','develop'].includes(intent) ? 4500 : 6000;
   const sources = groups.filter(g => g.files.length || g.evidence.length || g.warnings.length).length;
-  const ceiling = explicitTokens ?? Math.min(10000, base + 1500 * Math.max(0, sources-1));
+  const original = Math.min(10000, base + boost + 1500 * Math.max(0, sources-1));
+  const session = automatic && usage ? sessionLimit(usage, original) : undefined;
+  const ceiling = explicitTokens ?? session?.adjustedLimit ?? original;
+  const recovery = session && (session.remainingTokens < session.windowTokens * .05 || ceiling < 500);
   type Field = 'files'|'warnings'|'evidence';
   const count = (field: Field) => groups.reduce((n,g) => n + g[field].length, 0);
   const candidates = count('files') + count('warnings') + count('evidence');
-  const next = intent === 'release' ? 'Read files and verify Git revision, backup and rollback' : 'Read listed files at indicated lines';
+  const next = intent === 'resume' ? 'Confirm task via task_query and task_history' : intent === 'release' ? 'Read files and verify Git revision, backup and rollback' : 'Read listed files at indicated lines';
   function pack(groupEdges: boolean, limit: number) {
     const omitted = {files:count('files'), warnings:count('warnings'), evidence:count('evidence')};
-    const requestedTokens = explicitTokens ?? 1000;
+    const requestedTokens = explicitTokens ?? Math.min(1000,ceiling);
     const budget = {requestedTokens, usedTokens:requestedTokens, truncated:false, omitted, shortened:0,
-      ...(automatic ? {automatic:true} : {})};
+      ...(automatic ? {automatic:true} : {}), ...(boost ? {historyBoost:boost} : {}), ...(session ? {session} : {})};
     const metrics = {calls, elapsedMs:0, candidates, returned:0};
     const result = {files:[] as Item[], warningCount:omitted.warnings, warnings:[] as Item[],
-      intent, projects, next, evidence:[] as Item[], budget, metrics};
+      intent, projects, next:recovery ? 'task_checkpoint' : next, evidence:[] as Item[], budget, metrics};
 
     // The omitted counters only decrease. Reserve digits for elapsed, returned and shortened.
     let remaining = requestedTokens - estimateTokens(JSON.stringify(result)) - 6;
+    if (remaining < 0 && recovery) throw new ProjectContextError('CONTEXT_WINDOW_EXHAUSTED','Resume after compaction.');
     // Expand only for content we can actually include, without rerunning retrieval.
     function fits(cost: number) {
       if (cost <= remaining) return true;
-      const extra = Math.ceil((cost - remaining) / 500) * 500;
-      if (budget.requestedTokens + extra > ceiling) return false;
+      const extra = Math.min(ceiling-budget.requestedTokens,Math.ceil((cost - remaining) / 500) * 500);
+      if (remaining + extra < cost) return false;
       budget.requestedTokens += extra;
       remaining += extra;
       return true;
@@ -172,18 +198,38 @@ export function packCompact(groups: Group[], projects: string[], intent: string,
         if (item) add(field,item,group.notes?.has(item) ?? false);
       }
     }
+    if (recovery) {
+      for (const g of groups) for (const e of g.evidence) {
+        if (g.rules?.has(e) || e.kind === 'constraint' || e.kind === 'preference') add('evidence',e,false);
+      }
+      include('warnings');
+    }
+    if (recovery) for (const kind of ['active','completed']) for (const g of groups) {
+      for (const e of g.evidence) if (e.kind === kind) {
+        const brief = {...e};
+        for (const field of ['goal','summary']) {
+          const value = brief[field];
+          if (typeof value === 'string' && value.length > 72) brief[field] = Array.from(value).slice(0,71).join('') + '…';
+        }
+        const before = metrics.returned;
+        add('evidence',brief,false);
+        if (metrics.returned > before && (brief.goal !== e.goal || brief.summary !== e.summary)) budget.shortened++;
+      }
+    }
     include('files',0,1);
-    include('warnings');
-    include('evidence',0,3);
-    include('files',1);
-    include('evidence',3);
-    if (!result.files.length) result.next = 'project_find_files';
+    if (!recovery) {
+      include('warnings');
+      include('evidence',0,3);
+      include('files',1);
+      include('evidence',3);
+      if (!result.files.length && intent !== 'resume') result.next = 'project_find_files';
+    }
     budget.truncated = metrics.returned < candidates;
 
     return result;
   }
   let best = pack(automatic,180);
-  for (const limit of automatic ? [100,64,40] : [180,100,64,40]) {
+  for (const limit of recovery ? [] : automatic ? [100,64,40] : [180,100,64,40]) {
     if (!best.budget.truncated) break;
     const attempt = pack(true,limit);
     if (attempt.files.length >= best.files.length && attempt.warnings.length >= best.warnings.length
@@ -192,5 +238,6 @@ export function packCompact(groups: Group[], projects: string[], intent: string,
   best.metrics.elapsedMs = Math.round(performance.now()-start);
   const size = () => estimateTokens(JSON.stringify(best));
   while (best.budget.usedTokens !== size()) best.budget.usedTokens = size();
+  if (session && best.budget.usedTokens > ceiling) throw new ProjectContextError('CONTEXT_WINDOW_EXHAUSTED','Resume after compaction.');
   return best;
 }

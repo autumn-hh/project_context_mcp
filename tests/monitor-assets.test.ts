@@ -64,6 +64,19 @@ it("shows a baseline for zero and a gap for missing samples", () => {
   expect(bars[1][0].style.height).not.toBe('0');
 });
 
+it("renders estimated window and budget limits and clears missing snapshots", () => {
+  const host = { hidden:true, append:vi.fn(), replaceChildren:vi.fn() };
+  const render = new Function("document", "element", "projectById", "formatDate", MONITOR_JS + "return renderSession;")(
+    {getElementById:()=>host}, (_tag:string,_cls:string,value:string)=>value, ()=>({name:"demo"}), String);
+  render({source:"codex",sampledAt:222,windowTokens:20000,usedTokens:18000,remainingTokens:2000,
+    originalLimit:6000,adjustedLimit:1500,requestedTokens:1000,tokens:700,compactions:0});
+  expect(host.hidden).toBe(false);
+  expect(host.append.mock.calls[0]!.join(" ")).toMatch(/10.0%.*上限.*→.*组装约 700 Token.*demo.*Codex.*222.*压缩 0 次/);
+  render(null);
+  expect(host.hidden).toBe(true);
+  expect(host.replaceChildren).toHaveBeenCalledTimes(2);
+});
+
 it("displays known repeat comparisons and warns when budget omits warnings", () => {
   const tips = new Function(MONITOR_JS + "\nreturn monitorTips;")();
   const sample = { repeats: 3, same: 1, changed: 0, unknown: 2, compact: 4, contexts: 4, truncated: 2 };
@@ -72,6 +85,8 @@ it("displays known repeat comparisons and warns when budget omits warnings", () 
   expect(detail).toContain("结果相同 1 次，变化 0 次，未知 2 次");
   expect(detail).toContain("2 次精简明细中，遗漏文件 3 条、警告 1 条、证据 6 条，缩短预览 2 条");
   expect(detail).toContain("部分警告未返回");
+  const quality = tips({...sample,queries:5},{first:4,complete:3,observedTruncated:1,rechecked:1,sameContexts:1,sameTokens:450}).join('');
+  expect(quality).toMatch(/75.0%.*100.0%.*450 Token.*20.0%/);
 });
 
 it("keeps totals in the donut and sorts latency without changing the call order", () => {

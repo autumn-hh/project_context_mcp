@@ -532,6 +532,8 @@ MCP 的 `project_open` 会完成索引并自动启动受控 watcher；显式的 
 
 所有成功工具都会返回经过校验的 `structuredContent`，并保留 JSON `TextContent` 兼容旧客户端。为避免把同一份大结果重复放进模型上下文，超过约 2,000 个字符的 `TextContent` 会改为简短提示；完整结果仍在 `structuredContent.result` 中。`compact` 省略 `budgetTokens` 时按任务和候选体积自动调整，单项目上限为 3,000 至 6,000，跨项目最高 10,000。显式传入的预算始终优先。`full` 和恢复任务提示仍默认 3,000。
 
+自动预算根据 Codex 线程最近两分钟的用量估算剩余空间，低余量时优先保留规则和警告。余量充足的单仓请求可根据历史遗漏将基础上限增加 500 Token。输入“继续”可查找最近的任务检查点。详见[会话采样、恢复书签与关闭方式](docs/mcp-tool-guide.md)。
+
 ## MCP 资源与提示词
 
 - 静态项目注册表：`project-context://projects`

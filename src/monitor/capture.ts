@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { loadGlobalConfig } from "../config/paths.js";
-import { recordCall, type CallEvent } from "./store.js";
+import { recordCall, windowSample, type CallEvent } from "./store.js";
 
 const retrieval = new Set(["project_context", "project_find_files", "project_search", "project_search_enhanced"]);
 export function monitorEnabled() {
@@ -34,7 +34,17 @@ function eventFor(tool: string, input: unknown, output: unknown, start: number):
   const context = !failed && tool === "project_context";
   const budget = fields(data.budget);
   const compact = context && Array.isArray(data.files);
+  const sample = compact && budget.session != null && windowSample.safeParse({
+    ...fields(budget.session), requestedTokens: budget.requestedTokens,
+  });
   const omitted = fields(budget.omitted);
+  // Train only on single-project automatic requests with observed headroom. Missing
+  // telemetry, session pressure and user-provided limits must not inflate the cap.
+  const historyIntent = sample && sample.success && budget.automatic === true && args.budgetTokens == null &&
+    sample.data.remainingTokens >= sample.data.windowTokens * .4 && sample.data.adjustedLimit === sample.data.originalLimit &&
+    Array.isArray(data.projects) && data.projects.length === 1 && data.projects[0] === id &&
+    typeof data.intent === 'string' && /^(locate|modify|develop|explain|impact|debug|resume|release)$/.test(data.intent)
+    ? data.intent : null;
   const items = tool === "project_search" ? result : tool === "project_search_enhanced" ? data.hits : data.files ?? data.relevant;
   const query = retrieval.has(tool);
   return {
@@ -43,6 +53,8 @@ function eventFor(tool: string, input: unknown, output: unknown, start: number):
     fingerprint: query ? createHash("sha256").update(JSON.stringify(args, Object.keys(args).sort())).digest("hex") : null,
     resultDigest: query && !failed && result != null ? digest(tool, result) : null,
     compact: context ? compact : null,
+    historyIntent,
+    ...(sample && sample.success ? { sample: sample.data } : {}),
     omittedFiles: compact ? count(omitted.files) : null,
     omittedWarnings: compact ? count(omitted.warnings) : null,
     omittedEvidence: compact ? count(omitted.evidence) : null,

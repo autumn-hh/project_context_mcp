@@ -12,6 +12,16 @@ function call(at: number, fields: Partial<CallEvent> = {}): CallEvent {
 }
 
 describe("monitorReport", () => {
+  it('uses fresh compact requests and full follow-up windows, isolating projects and counting one retry', () => {
+    const ctx = {tool:'project_context',compact:true,truncated:true,shortened:0,tokens:500,resultDigest:'abc'};
+    const rows = [call(start,ctx),call(start+1,{...ctx,projectId:'b',truncated:false}),
+      call(start+2,{...ctx,failed:true}),call(start+3,ctx),call(start+4,ctx),
+      call(start+5,{...ctx,projectId:'c',truncated:false,shortened:1}),
+      call(start+6,{...ctx,projectId:'d',shortened:null}),
+      call(start+300005,ctx),call(now-100,ctx),call(now,{...ctx,resultDigest:'new'})];
+    expect(monitorReport(rows,1,now,true).quality).toEqual({first:5,complete:1,observedTruncated:2,
+      rechecked:1,sameContexts:1,sameTokens:500});
+  });
   it("uses pre-window calls only for rolling repeat detection and isolates projects and tools", () => {
     const report = monitorReport([
       call(start - 300_000), call(start), call(start + 1, { projectId: "b" }),

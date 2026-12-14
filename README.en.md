@@ -530,6 +530,8 @@ Directories with the same names remain indexable in ordinary application reposit
 
 Successful tools return validated `structuredContent` and retain JSON `TextContent` for older clients. To avoid placing the same large result into a model context twice, `TextContent` above roughly 2,000 characters is replaced with a short notice; the complete result remains in `structuredContent.result`. Omit `budgetTokens` in compact mode for an adaptive budget based on intent and candidate size. Single-project ceilings range from 3,000 to 6,000 tokens, with up to 10,000 across projects. Explicit limits take precedence. Full mode and resume prompts still default to 3,000 tokens.
 
+Automatic compact budgets shrink with the current Codex thread’s estimated remaining space. Single-project requests with enough space can gain 500 tokens based on recent evidence omissions. Use “resume” to find saved progress. Local recovery bookmarks expire after seven days. Set `PROJECT_CONTEXT_SESSION_WINDOW=0` to disable sampling and bookmarks. See the [tool guide](docs/mcp-tool-guide.md).
+
 ## MCP Resources And Prompts
 
 - Static project registry: `project-context://projects`

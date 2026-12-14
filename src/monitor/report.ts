@@ -23,6 +23,9 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
     at: start + index * width, ...accumulator(), queries: 0, contexts: 0, tokens: 0,
   }));
   const latest = new Map<string, CallEvent>();
+  const pending = new Map<string, number>();
+  const quality = { first:0, complete:0, observedTruncated:0, rechecked:0, sameContexts:0, sameTokens:0 };
+  let latestCompact: CallEvent | undefined;
   const overall = accumulator();
   const byTool = new Map<string, ReturnType<typeof accumulator>>();
   const counts = { queries: 0, contexts: 0, compact: 0, tokens: 0, truncated: 0, empty: 0,
@@ -36,10 +39,30 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
     let comparison: Comparison = null;
     if (fingerprint !== null) {
       const key = JSON.stringify([projectId, tool, fingerprint]);
+      const priorCut = pending.get(key);
+      if (priorCut !== undefined && !failed) {
+        if (at - priorCut <= REPEAT_WINDOW_MS) quality.rechecked++;
+        pending.delete(key);
+      }
       const previous = latest.get(key);
       if (previous && at - previous.at <= REPEAT_WINDOW_MS) {
         comparison = failed || previous.failed || !event.resultDigest || !previous.resultDigest ? "unknown"
           : event.resultDigest === previous.resultDigest ? "same" : "changed";
+      }
+      if (at >= start && !failed && tool === 'project_context') {
+        if (comparison === 'same' && tokens !== null) {
+          quality.sameContexts++;
+          quality.sameTokens += tokens;
+        }
+        if (compact && !comparison && truncated != null && event.shortened != null) {
+          quality.first++;
+          if (!truncated && event.shortened === 0) quality.complete++;
+          // Only include first calls with a full five-minute observation window.
+          if (truncated && at <= now - REPEAT_WINDOW_MS) {
+            quality.observedTruncated++;
+            pending.set(key,at);
+          }
+        }
       }
       latest.set(key, event);
     }
@@ -66,7 +89,10 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
       counts.tokens += tokens ?? 0;
       bucket.contexts++;
       bucket.tokens += tokens ?? 0;
-      if (compact) counts.compact++;
+      if (compact) {
+        counts.compact++;
+        latestCompact = event;
+      }
       if (truncated) counts.truncated++;
       if (compact && omittedFiles != null && omittedWarnings != null && omittedEvidence != null && shortened != null) {
         counts.detailed++;
@@ -87,5 +113,7 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
   });
   const tools = Array.from(byTool, ([tool, stats]) => ({ tool, ...summarize(stats) }))
     .sort((a, b) => b.calls - a.calls || a.tool.localeCompare(b.tool));
-  return { now, enabled, summary: { ...summarize(overall), ...counts }, trend, tools, recent: recent.slice(-50).reverse() };
+  const session = latestCompact?.sample ? { ...latestCompact.sample, tokens: latestCompact.tokens,
+    projectId: latestCompact.projectId, at: latestCompact.at } : null;
+  return { now, enabled, session, quality, summary: { ...summarize(overall), ...counts }, trend, tools, recent: recent.slice(-50).reverse() };
 }

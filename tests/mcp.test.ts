@@ -11,6 +11,7 @@ import { createMcpServer } from "../src/mcp/server.js";
 import { startUiServer } from "../src/ui/server.js";
 import { measureCall } from "../src/monitor/capture.js";
 import { estimateTokens } from '../src/context/context-service.js';
+import { readRecovery } from '../src/context/window-watch.js';
 import { ProjectContextApp } from "../src/core/app.js";
 
 const execFileAsync = promisify(execFile);
@@ -34,6 +35,7 @@ describe("Project Context MCP", () => {
     await writeFile(join(projectRoot, "README.md"), "# Project\n\nDecision: memory must remain local.\n", "utf8");
     await writeFile(join(projectRoot, "docs", "adr.md"), "# ADR\n\nConstraint: exports must be authorized.\n", "utf8");
     previousEnvironment = {
+      CODEX_HOME: process.env.CODEX_HOME,
       PROJECT_CONTEXT_HOME: process.env.PROJECT_CONTEXT_HOME,
       PROJECT_CONTEXT_ALLOWED_ROOTS: process.env.PROJECT_CONTEXT_ALLOWED_ROOTS,
       PROJECT_CONTEXT_ALLOWED_OUTPUT_ROOTS: process.env.PROJECT_CONTEXT_ALLOWED_OUTPUT_ROOTS,
@@ -94,6 +96,36 @@ describe("Project Context MCP", () => {
     }
   });
 
+  it('uses the current thread bookmark before more recent tasks and honors explicit IDs', async () => {
+    process.env.CODEX_HOME = tempRoot;
+    const dir = join(tempRoot,'sessions','2025','01','02');
+    await mkdir(dir,{recursive:true});
+    const prefix = new Date(2025,0,2,12).getTime().toString(16).padStart(12,'0');
+    const threadId = prefix.slice(0,8)+'-'+prefix.slice(8)+'-7000-8000-000000000001';
+    const file = join(dir,'rollout-date-'+threadId+'.jsonl');
+    await writeFile(file,JSON.stringify({timestamp:new Date().toISOString(),type:'event_msg',payload:{
+      type:'token_count',info:{model_context_window:100000,last_token_usage:{total_tokens:97000}}}}));
+    const server = createMcpServer();
+    const client = new Client({name:'codex-mcp-client',version:'1'});
+    const [a,b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(b),client.connect(a)]);
+    try {
+      const projectId = String(object(await call(client,'project_open',{root:projectRoot})).id);
+      const start = await client.callTool({name:'task_start',arguments:{projectId,goal:'First'},_meta:{threadId}});
+      const first = object(start.structuredContent?.result).id;
+      await expect.poll(async () => (await readRecovery(join(tempRoot,'memory'),projectId,threadId))?.taskId).toBe(first);
+      for (let i=0;i<4;i++) await call(client,'task_start',{projectId,goal:'Later '+i});
+      const other = object(await call(client,'task_start',{projectId,goal:'Latest'})).id;
+      await writeFile(file,JSON.stringify({timestamp:new Date().toISOString(),type:'compacted'}));
+      const recover = async (task:string) => {
+        const r = await client.callTool({name:'project_context',arguments:{projectId,task,format:'compact'},_meta:{threadId}});
+        return array(object(r.structuredContent?.result).evidence).map(object).filter(x=>x.kind==='active').map(x=>x.id);
+      };
+      expect(await recover('继续')).toEqual([first]);
+      expect(await recover('继续 '+other)).toEqual([other]);
+    } finally { await client.close(); await server.close(); }
+  });
+
   it('puts cross-project evidence first and preserves the full context contract', async () => {
     const server = createMcpServer();
     const client = new Client({ name: 'compact-test', version: '1' });
@@ -146,6 +178,21 @@ describe("Project Context MCP", () => {
       }));
       expect(object(array(topical.files)[0]).path).toBe('仓库盘点七章操作说明.md');
       const automatic = object(topical.budget);
+      const low = await client.callTool({name:'project_context',arguments:{projectId,task,format:'compact'},
+        _meta:{'project-context/sessionWindow':{windowTokens:100000,usedTokens:97000,sampledAt:Date.now()}}});
+      expect(low.structuredContent?.result).toMatchObject({budget:{requestedTokens:500,
+        session:{source:'client',remainingTokens:3000,adjustedLimit:500}}});
+      expect(automatic.session).toBeUndefined();
+      const first = object(await call(client,'task_start',{projectId,goal:'Restore previous progress'}));
+      await call(client,'task_checkpoint',{projectId,taskId:first.id,summary:'Saved progress',next:['Verify build']});
+      await call(client,'task_start',{projectId,goal:'Other active work'});
+      const resumeTask = async (task:string) => array(object(await call(client,'project_context',{
+        projectId,task,format:'compact',
+      })).evidence).map(object).filter(e=>e.kind==='active');
+      expect(await resumeTask('继续昨天的任务')).toContainEqual(expect.objectContaining({id:first.id,next:['Verify build']}));
+      expect(await resumeTask('继续 '+first.id)).toEqual([expect.objectContaining({id:first.id,summary:'Saved progress'})]);
+      await call(client,'task_cancel',{projectId,taskId:first.id});
+      expect(await resumeTask('继续 '+first.id)).toEqual([]);
       expect(automatic.automatic).toBe(true);
       expect(automatic.usedTokens).toBe(estimateTokens(JSON.stringify(topical)));
       expect(automatic.usedTokens).toBeLessThanOrEqual(Number(automatic.requestedTokens));

@@ -1,6 +1,8 @@
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { measureCall } from "../src/monitor/capture.js";
+import { historyBoost } from '../src/monitor/history.js';
+import { monitorReport } from "../src/monitor/report.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +17,34 @@ function event(at: number): CallEvent {
     fingerprint: "digest", compact: true, tokens: 80, truncated: false, returned: 1,
     resultDigest: null, omittedFiles: null, omittedWarnings: null, omittedEvidence: null, shortened: null };
 }
+
+it('boosts only repeated omissions on different automatic requests with sufficient headroom',async()=>{
+  vi.stubEnv('PROJECT_CONTEXT_HOME',root);
+  vi.stubEnv('PROJECT_CONTEXT_MONITOR','1');
+  const projectId = 'prj_'+'a'.repeat(32);
+  const boost = () => historyBoost(root,projectId,'debug');
+  const capture = (task:string,remainingTokens=8000,automatic=true,omissions=3) =>
+    measureCall('project_context',{projectId,task},()=>({structuredContent:{result:{
+      intent:'debug',projects:[projectId],files:[],budget:{automatic,omitted:{evidence:omissions},requestedTokens:6000,
+        session:{source:'codex',sampledAt:Date.now(),windowTokens:10000,usedTokens:10000-remainingTokens,
+          remainingTokens,originalLimit:6000,adjustedLimit:6000}},
+    }}}));
+  try {
+    expect(boost()).toBe(0);
+    await capture('one'); await capture('one'); await capture('two');
+    await capture('low',3000); await capture('manual',8000,false);
+    expect(boost()).toBe(0);
+    await capture('three');
+    expect(boost()).toBe(500);
+    expect(historyBoost(root,projectId,'modify')).toBe(0);
+    expect(historyBoost(root,'other','debug')).toBe(0);
+    vi.stubEnv('PROJECT_CONTEXT_MONITOR','0');
+    expect(boost()).toBe(0);
+    vi.stubEnv('PROJECT_CONTEXT_MONITOR','1');
+    await capture('three',8000,true,0);
+    expect(boost()).toBe(0);
+  } finally { vi.unstubAllEnvs(); }
+});
 
 it("reads legacy rows before and after upgrading and hashes only stable result content", async () => {
   const db = new Database(join(root, "mcp-calls.sqlite"));
@@ -40,6 +70,31 @@ it("reads legacy rows before and after upgrading and hashes only stable result c
     expect(rows[2]?.resultDigest).toBe(rows[1]?.resultDigest);
     expect(rows[3]?.resultDigest).not.toBe(rows[1]?.resultDigest);
     expect(JSON.stringify(rows)).not.toMatch(/private-query|private-path/);
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it("retains only whitelisted session counters and never reuses a previous compact snapshot", async () => {
+  vi.stubEnv("PROJECT_CONTEXT_HOME", root);
+  vi.stubEnv("PROJECT_CONTEXT_MONITOR", "1");
+  try {
+    const sample = {source:"client", sampledAt:Date.now(), windowTokens:10000, usedTokens:9000,
+      remainingTokens:1000, originalLimit:6000, adjustedLimit:1500};
+    const capture = (session?: unknown) => measureCall("project_context", {}, () => ({structuredContent: {result: {
+      files: [], budget: {session, requestedTokens:1000, usedTokens:700},
+    }}}));
+    await capture({...sample, threadId:"private-id"});
+    const report = () => monitorReport(readCalls(root, 0), 1, Date.now(), true);
+    expect(report().session).toMatchObject({...sample, requestedTokens:1000, tokens:700});
+    const db = new Database(join(root, "mcp-calls.sqlite"));
+    try {
+      expect(db.prepare("SELECT windowJson FROM calls").pluck().get()).not.toContain("private-id");
+      db.exec("UPDATE calls SET windowJson = '{'");
+      expect(report().session).toBeNull();
+    } finally { db.close(); }
+    await capture(sample);
+    await capture();
+    expect(report().session).toBeNull();
+    expect(report().summary.compact).toBe(3);
   } finally { vi.unstubAllEnvs(); }
 });
 

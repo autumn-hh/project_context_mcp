@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { measureCall } from "../monitor/capture.js";
+import { sessionWindow } from '../context/session-window.js';
+import { WindowWatch, readRecovery } from '../context/window-watch.js';
 import { compactContext, intents } from '../context/compact-context.js';
 import { withTaskActivity } from '../tasks/task-activity.js';
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -62,13 +64,34 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
       "Use project_find_files for missing paths and project_search for targeted excerpts. Verify Git state before releases. " +
       "Use task_query to resume existing work. Review memory candidates individually before accepting.",
   });
+  const windows = new WindowWatch();
   const register: McpServer["registerTool"] = (name, config, handler) => {
     const measured = (...args: unknown[]) => measureCall(name, args[0], async () => {
       if (config.annotations?.readOnlyHint) return Reflect.apply(handler, undefined, args);
       // A write may change the index independently of the file watcher.
       pendingFinds.clear();
       writesInProgress++;
-      try { return await Reflect.apply(handler, undefined, args); }
+      try {
+        const response = await Reflect.apply(handler, undefined, args);
+        if (server.server.getClientVersion()?.name === 'codex-mcp-client' &&
+            /^task_(start|checkpoint|reopen|complete|cancel)$/.test(name) && !response.isError &&
+            isRecord(args[0]) && typeof args[0].projectId === 'string') {
+          const projectId = args[0].projectId;
+          const task = response.structuredContent?.result;
+          const meta = isRecord(args[1]) ? args[1]._meta : undefined;
+          if (isRecord(task) && typeof task.id === 'string' && isRecord(task.checkpoint)) {
+            if (task.status !== 'in_progress' || !['executing','acceptance'].includes(String(task.checkpoint.stage))) {
+              windows.unbind(projectId,task.id);
+            } else if (isRecord(meta)) {
+              try {
+                windows.bind(meta.threadId,projectId,task.id,(await loadGlobalConfig()).storageRoot,
+                  typeof task.updatedAt === 'string' ? task.updatedAt : undefined);
+              } catch { /* An optional watch cannot invalidate a committed task write. */ }
+            }
+          }
+        }
+        return response;
+      }
       finally { writesInProgress--; }
     });
     const tool = server.registerTool(name, config, measured as typeof handler);
@@ -337,10 +360,16 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
       budgetTokens: z.number().int().min(500).max(100_000).optional().describe('Omit for adaptive compact budgets or 3000 in full mode. Set an explicit token cap to override.'),
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, ({ projectId, task, budgetTokens, format, relatedProjectIds, intent }) => withApp(async (app) => {
+  }, ({ projectId, task, budgetTokens, format, relatedProjectIds, intent }, extra) => withApp(async (app) => {
     if (format === 'compact' || relatedProjectIds.length || intent !== 'auto') {
       if (format === 'full') throw new Error('Related projects and explicit intent require compact format.');
-      return compactContext(app, [projectId,...relatedProjectIds], task, budgetTokens, intent, recent);
+      const meta = extra._meta;
+      const codex = server.server.getClientVersion()?.name === 'codex-mcp-client';
+      const usage = budgetTokens === undefined && (codex || meta?.['project-context/sessionWindow'] !== undefined)
+        ? await sessionWindow(meta) : undefined;
+      const bookmark = codex && budgetTokens === undefined && (intent === 'resume' || intent === 'auto')
+        ? await readRecovery(app.storageRoot,projectId,meta?.threadId) : undefined;
+      return compactContext(app, [projectId,...relatedProjectIds], task, budgetTokens, intent, recent, usage, bookmark?.taskId);
     }
     await app.ensureProjectReady(projectId);
     return app.context(projectId, task, budgetTokens, await semanticCodeHits(app, projectId, task));
@@ -726,7 +755,7 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     annotations: { readOnlyHint: false, idempotentHint: false, openWorldHint: true },
   }, ({ remoteName, key, directory }) => withApp(app => app.restoreRemote(remoteName, key, directory)));
   registerPrompts(server);
-  server.server.onclose = stopAllProjectWatches;
+  server.server.onclose = () => { windows.close(); stopAllProjectWatches(); };
   return server;
 }
 
@@ -824,7 +853,8 @@ function contextPreview(value: unknown) {
 
 function response(value: unknown) {
   const serialized = JSON.stringify(value, null, 2) ?? String(value);
-  const text = serialized.length <= MAX_TEXT_CONTENT_CHARS
+  const text = isRecord(value) && value.next === 'task_checkpoint' && isRecord(value.budget) && value.budget.session
+    ? 'See structuredContent.result. Save progress.' : serialized.length <= MAX_TEXT_CONTENT_CHARS
     ? serialized
     : contextPreview(value) ?? JSON.stringify({
       notice: "Large result omitted from text content to avoid duplicating structured data in the client context.",
