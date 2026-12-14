@@ -35,7 +35,7 @@ node dist/cli.js sync conflicts <local-project-id>
 node dist/cli.js sync resolve <local-project-id> --table memories --entity <memory-id> --choose <event-id>
 ```
 
-新增 MCP：sync_status、sync_push、sync_pull、sync_conflicts、sync_resolve。配置由本地 CLI 显式完成。工作台远程备份页含同步状态、推拉和冲突版本选择。网络不通时本地写入与队列持久化；当前显式推拉，不自动后台轮询。界面「本地队列已处理」不保证远端没有刚出现的新事件。
+MCP 提供 `sync_status`、`sync_transfer`、`sync_conflicts` 和 `sync_resolve`。推拉由 `sync_transfer` 的 `direction` 参数选择，取值为 `push` 或 `pull`。配置由本地 CLI 显式完成。工作台远程备份页含同步状态、推拉和冲突版本选择。网络不通时本地写入与队列持久化；当前显式推拉，不自动后台轮询。界面「本地队列已处理」不保证远端没有刚出现的新事件。
 
 首版限制：单批最多1000事件/8MiB，单次push最多100批；pull最多100页、每页1000对象。依赖缺失事件保留等待，不应用残缺关系。所有事件和墓碑保留，不做压缩；完整历史较大时需评估存储与首次拉取成本。默认知识包不会复制设备/同步队列；克隆已启用同步的整库到其他设备会拒绝身份冲突，应用知识快照初始化。
 

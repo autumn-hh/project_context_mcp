@@ -18,6 +18,7 @@
     "docs/sync-protocol.md",
     "docs/team-service.md",
     "docs/search-extensions.md",
+    "docs/mcp-tool-guide.md",
     "docs/local-memory-recall.md",
     "docs/graph-query-benchmark-2026-10-12.md",
     "docs/ui-design.md",
@@ -58,11 +59,13 @@
     "tree-sitter-python": "0.21.0",
     "tree-sitter-rust": "0.21.0",
     "tree-sitter-typescript": "^0.23.2",
+    "ws": "^8.23.0",
     "zod": "^4.0.0"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.0",
     "@types/node": "^22.0.0",
+    "@types/ws": "^8.18.2",
     "tsx": "^4.0.0",
     "typescript": "^5.9.0",
     "vitest": "^3.0.0"

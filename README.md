@@ -313,7 +313,7 @@ node dist/cli.js project restore-encrypted D:\ProjectMemoryBackups\my-app.pcmb `
 
 Project Context MCP 不绑定某一个 AI 客户端。Codex、Claude Code、Cursor 以及其他支持 stdio MCP 的客户端都可以连接同一套本地项目数据。
 
-这里的“默认启动”分为两层：先在所用客户端中注册 MCP 服务，再通过该客户端的全局会话规则，引导它在仓库首个任务中调用 `project_open` 和 `project_context`。`project_open` 会在 MCP 内部完成首次或增量索引并启动变更监听，无需客户端单独调用 `project_index` 或 `project_watch_start`。仅启动客户端但不开始任务时，不会在后台扫描磁盘。
+这里的“默认启动”分为两层：先在所用客户端中注册 MCP 服务，再通过该客户端的全局会话规则，引导它在仓库首个任务中调用 `project_open` 和 `project_context`。`project_open` 会在 MCP 内部完成首次或增量索引并启动变更监听，无需客户端单独调用 `project_index` 或 `project_watch`。仅启动客户端但不开始任务时，不会在后台扫描磁盘。
 
 ### 安装完成后还要配置什么
 
@@ -333,7 +333,7 @@ Project Context MCP 不绑定某一个 AI 客户端。Codex、Claude Code、Curs
 | Claude Code | `%USERPROFILE%\.claude\CLAUDE.md` | `~/.claude/CLAUDE.md` |
 | Cursor 或其他 MCP 客户端 | 使用客户端提供的全局 MCP 配置和 User Rules | 使用客户端提供的全局 MCP 配置和 User Rules |
 
-这 3 项只需要为所用客户端配置一次。以后进入位于允许根目录下的任意仓库，直接描述正常开发任务即可，不需要修改项目提示词，也不需要手动调用 `project_index`、`project_watch_start` 或判断任务长短。MCP 会在 `project_open` 后托管当前进程的索引与 watcher；候选记忆仍需人工审核，不会自动进入正式上下文。
+这 3 项只需要为所用客户端配置一次。以后进入位于允许根目录下的任意仓库，直接描述正常开发任务即可，不需要修改项目提示词，也不需要手动调用 `project_index`、`project_watch` 或判断任务长短。MCP 会在 `project_open` 后托管当前进程的索引与 watcher；候选记忆仍需人工审核，不会自动进入正式上下文。
 
 下面按顺序给出从安装到验证的完整命令。已经完成某一步的用户可以直接跳到下一步。
 
@@ -461,17 +461,31 @@ project_context
 
 客户端配置细节可参考对应官方文档：Codex 的 [MCP](https://developers.openai.com/codex/mcp/) 与 [Customization / AGENTS.md](https://developers.openai.com/codex/concepts/customization/)，以及 Claude Code 的 [MCP](https://docs.anthropic.com/en/docs/claude-code/mcp) 文档。
 
-## MCP 工具（53 个，本地 stdio）
+## 旧版 MCP 工具迁移
+
+更新客户端配置中的调用名称后，重连 stdio 服务以刷新工具清单。迁移期间，可在服务启动参数末尾加入 `--legacy-tools`，继续使用旧名称。
+
+| 原调用 | 默认调用 |
+| --- | --- |
+| `task_instruction_claim`、`task_instruction_resolve` | `task_instruction`，传 `action: "claim"` 或 `"resolve"` |
+| `project_watch_start`、`project_watch_stop`、`project_watch_list` | `project_watch`，传 `action: "start"`、`"stop"` 或 `"list"` |
+| `project_unarchive` | `project_archive`，传 `archived: false` |
+| `sync_push`、`sync_pull` | `sync_transfer`，传 `direction: "push"` 或 `"pull"` |
+
+## MCP 工具（51 个，本地 stdio）
+
+[工具选择指南](docs/mcp-tool-guide.md)覆盖默认、开发精简、兼容及团队工具。给本地服务启动命令追加 `--development-tools` 可按需精简到 23 个工具。
 
 - `project_backup_remote`、`project_restore_remote`
-- `sync_status`、`sync_push`、`sync_pull`、`sync_conflicts`、`sync_resolve`
+- `sync_status`、`sync_transfer`、`sync_conflicts`、`sync_resolve`
 - `project_search_enhanced`、`project_definition`（明确配置插件/服务后使用）
 
 - `storage_status`
-- `project_open`、`project_list`、`project_update`、`project_archive`、`project_unarchive`、`project_relocate`
+- `project_open`、`project_list`、`project_update`、`project_archive`、`project_relocate`
 - `project_delete`、`project_restore`、`project_restore_encrypted`
+- `project_find_files` 按需求、路径或符号定位文件，默认返回 15 个文件、推荐依据和每个文件最多 3 段行号范围。
 - `project_index`、`project_search`、`project_context`、`project_health`
-- `project_watch_start`、`project_watch_stop`、`project_watch_list`
+- `project_watch`
 - `project_doctor`、`project_backup`、`project_backup_encrypted`、`project_export`
 - `project_storage`、`project_cleanup`、`project_maintenance_configure`
 - `memory_remember`、`memory_list`、`memory_update_status`
@@ -479,7 +493,7 @@ project_context
 - `memory_knowledge`：本地实体、别名和带原文证据的关系候选，支持查询、提议与明确审核；网页入口为“记忆关系 → 实体与关系”。无需新增服务或模型依赖，审核后别名参与任务上下文。见[整理与使用说明](docs/memory-graph.md)。
 - `memory_candidates`、`memory_candidate_accept`、`memory_candidate_reject`
 - `user_memory_remember`、`user_memory_list`、`user_memory_update_status`
-- `task_start`、`task_checkpoint`、`task_list`、`task_query`、`task_history`、`task_complete`、`task_cancel`、`task_reopen`
+- `task_start`、`task_checkpoint`、`task_list`、`task_query`、`task_history`、`task_complete`、`task_cancel`、`task_reopen`、`task_instruction`
 
 `project_index` 会返回符号与关系总数、过期记忆 ID、新生成的候选以及 Git 元数据。索引和 watcher 会跳过常见跨语言编译产物，包括 C/C++ 的 `.d` 依赖文件、`.o/.obj` 目标文件、`.a/.lib` 静态库、预编译头、Java/Python 字节码以及覆盖率和性能分析输出。存在 Git 时优先使用 Git 证据；没有 Git 的项目仍可以根据新增或修改的知识文档生成候选。每个已完成任务最多生成一条候选，依次优先使用任务摘要、第一条风险和第一条明确具有长期价值的已完成事项，避免把普通执行记录拆成多条待审记忆。系统不会返回或保存完整 diff。候选记忆在调用 `memory_candidate_accept` 前始终只处于待审核状态。
 
@@ -491,7 +505,7 @@ Schema v5 为 `chunks(source_id)` 添加索引，使来源删除和外键检查�
 
 项目 Schema v6 为文件来源记忆绑定增加段落摘录和摘录哈希。当整文件哈希变化但标准化后的来源段落仍然存在时，绑定会更新文件哈希与行号范围并保持活跃；段落变化或缺失时则变为 `stale`。没有摘录的旧版绑定继续使用保守的整文件失效策略。注册表 Schema v2 增加项目归档状态和用户记忆。
 
-MCP 的 `project_open` 会完成索引并自动启动受控 watcher；显式的 `project_watch_start`、`project_watch_stop` 和 `project_index` 继续作为诊断与手动控制接口。watcher 只在 MCP 或 CLI 进程生命周期内存在，会忽略内部数据库、版本控制元数据、依赖和常见构建目录，并与索引器使用同一套 `.git/info/exclude`、根目录 `.gitignore` 和 `.project-context-ignore` 规则（修改后立即重新加载），对其余文件事件防抖并运行相同的增量索引。多个进程（如同时运行的 Claude Code、Codex 与 Web 工作台）监听同一项目时，数据库内的索引租约保证同一时间只有一个进程索引；其他进程等待其结束，若该次索引已覆盖自己看到的文件变化则直接跳过。持有者每 30 秒续期，进程退出后租约 2 分钟内失效，其未完成的运行记录随即标记为失败。它不会接受记忆候选；MCP 连接关闭时会释放 watcher。
+MCP 的 `project_open` 会完成索引并自动启动受控 watcher；显式的 `project_watch` 和 `project_index` 继续作为诊断与手动控制接口。watcher 只在 MCP 或 CLI 进程生命周期内存在，会忽略内部数据库、版本控制元数据、依赖和常见构建目录，并与索引器使用同一套 `.git/info/exclude`、根目录 `.gitignore` 和 `.project-context-ignore` 规则（修改后立即重新加载），对其余文件事件防抖并运行相同的增量索引。多个进程（如同时运行的 Claude Code、Codex 与 Web 工作台）监听同一项目时，数据库内的索引租约保证同一时间只有一个进程索引；其他进程等待其结束，若该次索引已覆盖自己看到的文件变化则直接跳过。持有者每 30 秒续期，进程退出后租约 2 分钟内失效，其未完成的运行记录随即标记为失败。它不会接受记忆候选；MCP 连接关闭时会释放 watcher。
 
 加密备份使用带版本号的认证格式，包含随机盐和 IV、scrypt 密钥派生以及 AES-256-GCM。MCP 和 CLI 只接受环境变量名称 `passphraseEnv`，不接受原始口令。口令不会被存储，因此一旦丢失，备份将无法恢复。无论成功还是失败，明文临时备份文件都会被删除。
 

@@ -15,9 +15,10 @@ import { DEFAULT_CONTEXT_BUDGET_TOKENS } from "../context/context-service.js";
 import { briefCleanupResult, maintenancePolicySchema, retentionDaysSchema } from "../maintenance/storage-maintenance.js";
 import { withBriefProtection } from "../indexing/content-protection.js";
 import { taskQuerySchema } from "../tasks/task-query.js";
+import { claimTaskInstructionSchema, resolveTaskInstructionSchema } from "../tasks/task-dispatch.js";
 import { taskWorkflowShape } from '../tasks/task-workflow.js';
 import { SYNC_TABLES } from "../storage/sync/event-store.js";
-import { searchWithEmbeddings } from "../search/embeddings.js";
+import { searchWithEmbeddings, semanticCodeHits } from "../search/embeddings.js";
 import { lspDefinition } from "../lsp/bridge.js";
 import { memoryGraphInputShape, memoryGraphNodeIdSchema } from "../memory/graph-input.js";
 import { knowledgeDocumentSchema } from "../memory/knowledge-schema.js";
@@ -40,18 +41,35 @@ const checkpointSchema = {
 const outputSchema = { result: z.unknown() };
 const MAX_TEXT_CONTENT_CHARS = 2_000;
 
-export function createMcpServer(): McpServer {
-  const server = new McpServer({ name: "project-context-mcp", version: PACKAGE_VERSION });
-  server.registerTool("project_search_enhanced", {
-    description:"Search with an explicitly configured embedding plugin; fall back to local search when unavailable.",outputSchema,
+const developmentTools = new Set([
+  "storage_status", "project_open", "project_list", "project_health", "project_doctor", "project_index",
+  "project_context", "project_find_files", "project_search", "project_definition",
+  "memory_remember", "memory_list", "memory_candidates", "memory_candidate_accept", "memory_candidate_reject",
+  "task_start", "task_checkpoint", "task_query", "task_history", "task_instruction", "task_reopen", "task_complete", "task_cancel",
+]);
+
+export function createMcpServer({ legacyTools = false, development = false }: { legacyTools?: boolean; development?: boolean } = {}): McpServer {
+  if (legacyTools && development) throw new Error("Choose either --development-tools or --legacy-tools.");
+  const server = new McpServer({ name: "project-context-mcp", version: PACKAGE_VERSION }, {
+    instructions: "Start with storage_status and project_open once per repository connection. Reuse the project ID. " +
+      "Use project_context for task context, project_find_files for ranked paths and project_search for excerpts. " +
+      "Use task_query to resume existing work. Review memory candidates individually before accepting.",
+  });
+  const register: McpServer["registerTool"] = (name, config, handler) => {
+    const tool = server.registerTool(name, config, handler);
+    if (development && !developmentTools.has(name)) tool.remove();
+    return tool;
+  };
+  register("project_search_enhanced", {
+    description:"Hybrid search of active memories and optionally indexed code with a configured embedding plugin. Code requires a local plugin. Remote memory plugins may receive the query. Falls back to lexical search.",outputSchema,
     inputSchema:{projectId:z.string(),query:z.string().max(8000),limit:z.number().int().min(1).max(100).default(20)},
   },({projectId,query,limit})=>withApp(async app=>{await app.watchFlush(projectId);return searchWithEmbeddings(app,projectId,query,limit);}));
-  server.registerTool("project_definition", {
+  register("project_definition", {
     description:"Use a CLI-configured trusted local LSP server to find definitions within indexed project files. Coordinates are zero-based UTF-16.",outputSchema,
     inputSchema:{projectId:z.string(),path:z.string().min(1).max(2000),line:z.number().int().min(0),character:z.number().int().min(0)},
   },({projectId,path,line,character})=>withApp(app=>lspDefinition(app,projectId,path,line,character)));
 
-  server.registerTool("storage_status", {
+  register("storage_status", {
     description: "Check whether persistent Project Context storage has been configured.",
     outputSchema,
     annotations: { readOnlyHint: true, idempotentHint: true },
@@ -67,7 +85,7 @@ export function createMcpServer(): McpServer {
     }
   });
 
-  server.registerTool("project_open", {
+  register("project_open", {
     description: "Open a project, synchronize its index, and start managed process-lifetime change tracking.",
     outputSchema,
     inputSchema: { root: z.string().min(1) },
@@ -89,7 +107,7 @@ export function createMcpServer(): McpServer {
         } : {}),
       });
       const watch = app.watchStart(project.id, DEFAULT_WATCH_DEBOUNCE_MS, false);
-      return { ...project, managedIndex, watch };
+      return { ...project, managedIndex, watch, ...inboxHint(app, project.id) };
     } catch (error) {
       // An outdated process keeps serving reads from the existing index; only indexing pauses.
       if (!isOutdatedProcessError(error)) throw error;
@@ -97,42 +115,42 @@ export function createMcpServer(): McpServer {
     }
   }));
 
-  server.registerTool("project_list", {
+  register("project_list", {
     description: "List projects already registered in persistent storage.",
     outputSchema,
     inputSchema: { includeArchived: z.boolean().default(false) },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ includeArchived }) => withApp((app) => app.projects.list(includeArchived)));
 
-  server.registerTool("project_update", {
+  register("project_update", {
     description: "Update mutable project metadata without changing its root path.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1), name: z.string().min(1) },
     annotations: { idempotentHint: true },
   }, ({ projectId, name }) => withApp((app) => app.updateProject(projectId, name)));
 
-  server.registerTool("project_archive", {
-    description: "Archive a project while retaining its database, memories, tasks, and audit history.",
+  register("project_archive", {
+    description: "Set project archival status while retaining project data. Omit archived to archive; pass false to restore to the active list.",
     outputSchema,
-    inputSchema: { projectId: z.string().min(1) },
+    inputSchema: { projectId: z.string().min(1), archived: z.boolean().default(true) },
     annotations: { idempotentHint: true },
-  }, ({ projectId }) => withApp((app) => app.archiveProject(projectId)));
+  }, ({ projectId, archived }) => withApp((app) => archived ? app.archiveProject(projectId) : app.unarchiveProject(projectId)));
 
-  server.registerTool("project_unarchive", {
+  if (legacyTools) register("project_unarchive", {
     description: "Return an archived project to the default active project list.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1) },
     annotations: { idempotentHint: true },
   }, ({ projectId }) => withApp((app) => app.unarchiveProject(projectId)));
 
-  server.registerTool("project_relocate", {
+  register("project_relocate", {
     description: "Update a registered project to an authorized existing root without moving project files.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1), newRoot: z.string().min(1) },
     annotations: { idempotentHint: true, openWorldHint: true },
   }, ({ projectId, newRoot }) => withApp((app) => app.relocateProject(projectId, newRoot)));
 
-  server.registerTool("project_delete", {
+  register("project_delete", {
     description: "Preview or permanently purge an archived project with exact-ID confirmation and safety checks.",
     outputSchema,
     inputSchema: {
@@ -148,7 +166,7 @@ export function createMcpServer(): McpServer {
     ...(backupDestination ? { backupDestination } : {}),
   })));
 
-  server.registerTool("project_restore", {
+  register("project_restore", {
     description: "Restore a validated project backup into a new root or replace an explicitly confirmed archived project.",
     outputSchema,
     inputSchema: {
@@ -167,7 +185,7 @@ export function createMcpServer(): McpServer {
     ...(args.confirmProjectId ? { confirmProjectId: args.confirmProjectId } : {}),
   })));
 
-  server.registerTool("project_restore_encrypted", {
+  register("project_restore_encrypted", {
     description: "Decrypt and restore an authenticated project backup using a passphrase from a named environment variable.",
     outputSchema,
     inputSchema: {
@@ -188,7 +206,26 @@ export function createMcpServer(): McpServer {
     ...(args.confirmProjectId ? { confirmProjectId: args.confirmProjectId } : {}),
   })));
 
-  server.registerTool("project_watch_start", {
+  const watchShape = {
+    projectId: z.string().min(1), debounceMs: z.number().int().min(100).max(60_000), initialIndex: z.boolean(),
+  };
+  register("project_watch", {
+    description: "Manage this process's index watchers. list takes no projectId; stop takes projectId; start takes projectId and optional debounceMs and initialIndex.",
+    outputSchema, inputSchema: { action: z.enum(["start", "stop", "list"]), projectId: watchShape.projectId.optional(),
+      debounceMs: watchShape.debounceMs.optional(), initialIndex: watchShape.initialIndex.optional() },
+  }, ({ action, projectId, debounceMs, initialIndex }) => withApp(app => {
+    if (action !== "start" && (debounceMs !== undefined || initialIndex !== undefined)) {
+      throw new ProjectContextError("INVALID_WATCH_OPTIONS", "debounceMs and initialIndex apply only to start.");
+    }
+    if (action === "list") {
+      if (projectId !== undefined) throw new ProjectContextError("INVALID_WATCH_OPTIONS", "list returns all process watchers; omit projectId.");
+      return app.watchList();
+    }
+    if (!projectId) throw new ProjectContextError("INVALID_WATCH_OPTIONS", "start and stop require projectId.");
+    return action === "start" ? app.watchStart(projectId, debounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS, initialIndex ?? true) : app.watchStop(projectId);
+  }));
+
+  if (legacyTools) register("project_watch_start", {
     description: "Start a debounced process-lifetime watcher that incrementally indexes changes without accepting candidates.",
     outputSchema,
     inputSchema: {
@@ -201,20 +238,20 @@ export function createMcpServer(): McpServer {
     app.watchStart(projectId, debounceMs, initialIndex)
   )));
 
-  server.registerTool("project_watch_stop", {
+  if (legacyTools) register("project_watch_stop", {
     description: "Stop a process-lifetime project watcher.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1) },
     annotations: { idempotentHint: false },
   }, ({ projectId }) => withApp((app) => app.watchStop(projectId)));
 
-  server.registerTool("project_watch_list", {
+  if (legacyTools) register("project_watch_list", {
     description: "List process-lifetime project watchers and their latest index status.",
     outputSchema,
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, () => withApp((app) => app.watchList()));
 
-  server.registerTool("project_index", {
+  register("project_index", {
     description: "Incrementally index allowed text, code, configuration, and documentation files for a project.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1) },
@@ -233,8 +270,22 @@ export function createMcpServer(): McpServer {
     } : {}),
   })));
 
-  server.registerTool("project_search", {
-    description: "Search indexed text, symbols and active memories using FTS5, n-grams and fused memory recall. Memory hits can include matched terms and channels; use project_context for task-scoped selection.",
+  register("project_find_files", {
+    description: "Locate files by task, symbol, path or HTTP method and path. Returns ranked files, field mappings, static API traces and line evidence. Ask about impact for direct dependents. Use project_search for excerpts.",
+    outputSchema,
+    inputSchema: {
+      projectId: z.string().min(1),
+      query: z.string().trim().min(1).max(2048),
+      limit: z.number().int().min(1).max(100).default(15),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, ({ projectId, query, limit }) => withApp(async (app) => {
+    await app.watchFlush(projectId);
+    return app.findFiles(projectId, query, limit, await semanticCodeHits(app, projectId, query));
+  }));
+
+  register("project_search", {
+    description: "Find excerpts, symbols and active memories by keyword. Multiple hits per file are possible. Use project_context for task-scoped memory selection.",
     outputSchema,
     inputSchema: {
       projectId: z.string().min(1),
@@ -247,8 +298,8 @@ export function createMcpServer(): McpServer {
     return app.search(projectId, query, limit);
   }));
 
-  server.registerTool("project_context", {
-    description: "Assemble task-focused project context from active memories, task checkpoints, and indexed sources.",
+  register("project_context", {
+    description: "Start a task with budgeted context from scoped memories, checkpoints, ranked files and code relationships. Supply the full task description.",
     outputSchema,
     inputSchema: {
       projectId: z.string().min(1),
@@ -258,10 +309,10 @@ export function createMcpServer(): McpServer {
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId, task, budgetTokens }) => withApp(async (app) => {
     await app.watchFlush(projectId);
-    return app.context(projectId, task, budgetTokens);
+    return app.context(projectId, task, budgetTokens, await semanticCodeHits(app, projectId, task));
   }));
 
-  server.registerTool("memory_graph", {
+  register("memory_graph", {
     description: "Explore local knowledge with sparse possible topic links and explicit supersession. Possible links show shared terms and excerpts, never dependency or agreement. Use view=evidence for sources/tasks/scopes; history and task summaries are opt-in.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1), ...memoryGraphInputShape },
@@ -271,7 +322,7 @@ export function createMcpServer(): McpServer {
     return app.memoryGraph(projectId, options);
   }));
 
-  server.registerTool("memory_graph_node", {
+  register("memory_graph_node", {
     description: "Read a local memory graph node and its stored source evidence. Does not read arbitrary files or accept candidates.",
     outputSchema,
     inputSchema: {
@@ -285,7 +336,7 @@ export function createMcpServer(): McpServer {
     return app.memoryGraphNode(projectId, nodeId, { includeInactive, includeSummaries });
   }));
 
-  server.registerTool("memory_remember", {
+  register("memory_remember", {
     description: "Persist sourced memory. Optional knowledge declares entities, aliases and exact-quote relationships as pending proposals; it never auto-accepts relationships.",
     outputSchema,
     inputSchema: {
@@ -317,7 +368,7 @@ export function createMcpServer(): McpServer {
     ...(args.knowledge ? { knowledge: args.knowledge } : {}),
   })));
 
-  server.registerTool("memory_knowledge", {
+  register("memory_knowledge", {
     description: "List, propose or explicitly review local entity/alias/relationship annotations. Proposals need continuous memory quotations and remain pending until accept. Read original evidence and check negation, conditions and aliases before accepting; no automatic acceptance. Use expectedVersion for review and expectedMemoryHash for stale-write protection.",
     outputSchema,
     inputSchema: {
@@ -341,7 +392,7 @@ export function createMcpServer(): McpServer {
     return app.reviewKnowledge(args.projectId, { id: args.id, action: args.action, expectedVersion: args.expectedVersion });
   }));
 
-  server.registerTool("user_memory_remember", {
+  register("user_memory_remember", {
     description: "Persist a reviewed user-level memory with explicit cross-project scope.",
     outputSchema,
     inputSchema: {
@@ -370,7 +421,7 @@ export function createMcpServer(): McpServer {
     ...(args.supersedesId ? { supersedesId: args.supersedesId } : {}),
   })));
 
-  server.registerTool("user_memory_list", {
+  register("user_memory_list", {
     description: "List user-level memories by lifecycle status.",
     outputSchema,
     inputSchema: {
@@ -380,14 +431,14 @@ export function createMcpServer(): McpServer {
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ status, limit }) => withApp((app) => app.userMemories(status, limit)));
 
-  server.registerTool("user_memory_update_status", {
+  register("user_memory_update_status", {
     description: "Move a user-level memory to another lifecycle status.",
     outputSchema,
     inputSchema: { memoryId: z.string().min(1), status: memoryStatusSchema },
     annotations: { destructiveHint: true, idempotentHint: true },
   }, ({ memoryId, status }) => withApp((app) => app.setUserMemoryStatus(memoryId, status)));
 
-  server.registerTool("memory_list", {
+  register("memory_list", {
     description: "List project memories by lifecycle status.",
     outputSchema,
     inputSchema: {
@@ -398,7 +449,7 @@ export function createMcpServer(): McpServer {
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId, status, limit }) => withApp((app) => app.memories(projectId, status, limit)));
 
-  server.registerTool("memory_update_status", {
+  register("memory_update_status", {
     description: "Move a memory to another lifecycle status such as stale, conflicted, rejected, or deleted.",
     outputSchema,
     inputSchema: {
@@ -409,7 +460,7 @@ export function createMcpServer(): McpServer {
     annotations: { destructiveHint: true, idempotentHint: true },
   }, ({ projectId, memoryId, status }) => withApp((app) => app.setMemoryStatus(projectId, memoryId, status)));
 
-  server.registerTool("memory_candidates", {
+  register("memory_candidates", {
     description: "List sourced memory candidates that require explicit review before becoming long-term memory.",
     outputSchema,
     inputSchema: {
@@ -420,40 +471,60 @@ export function createMcpServer(): McpServer {
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId, status, limit }) => withApp((app) => app.candidates(projectId, status, limit)));
 
-  server.registerTool("memory_candidate_accept", {
+  register("memory_candidate_accept", {
     description: "Accept a reviewed candidate as sourced active memory. Optionally provide a stable type, title, and conclusion in review; the original candidate remains in the audit record.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1), candidateId: z.string().min(1), review: candidateReviewSchema.optional(), knowledge: knowledgeDocumentSchema.optional() },
     annotations: { idempotentHint: false },
   }, ({ projectId, candidateId, review, knowledge }) => withApp((app) => app.acceptCandidate(projectId, candidateId, review, knowledge)));
 
-  server.registerTool("memory_candidate_reject", {
+  register("memory_candidate_reject", {
     description: "Reject a reviewed memory candidate without deleting its audit record.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1), candidateId: z.string().min(1) },
     annotations: { destructiveHint: true, idempotentHint: true },
   }, ({ projectId, candidateId }) => withApp((app) => app.rejectCandidate(projectId, candidateId)));
 
-  server.registerTool("task_start", {
+  register("task_start", {
     description: "Start a persistent task with an acceptance goal. Defaults to executing; use backlog for unscheduled work. Waiting/paused require waitingReason; pause only on explicit user instruction.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1), goal: z.string().min(1), ...taskWorkflowShape },
     annotations: { idempotentHint: false },
   }, ({ projectId, goal, ...workflow }) => withApp((app) => app.startTask(projectId, goal, { source: "mcp", ...workflow })));
 
-  server.registerTool("task_checkpoint", {
+  register("task_checkpoint", {
     description: "Patch a task checkpoint atomically: omitted fields are preserved; supplied arrays replace the whole field and [] clears it. Record stage, next actions and acceptance evidence. Reuse requestId only for an identical retry. Closed tasks require task_reopen before changing required work or verification.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1), taskId: z.string().min(1), requestId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:/-]+$/).optional(), ...checkpointSchema },
     annotations: { idempotentHint: true },
-  }, ({ projectId, taskId, requestId, verification, ...checkpoint }) => withApp((app) => app.checkpoint(
+  }, ({ projectId, taskId, requestId, verification, ...checkpoint }) => withApp((app) => ({ ...app.checkpoint(
     projectId,
     taskId,
     { ...checkpoint, ...(verification !== undefined ? {verification:verification.map(item => ({command:item.command,status:item.status,...(item.summary !== undefined ? {summary:item.summary} : {})}))} : {}) },
     { source: "mcp", ...(requestId ? { requestId } : {}) },
-  )));
+  ), ...inboxHint(app, projectId, taskId) })));
 
-  server.registerTool("task_list", {
+  register("task_instruction", {
+    description: "Claim project queue work using a stable workerId; taskId and instructionId optionally target a follow-up. Resolve requires taskId, instructionId, the same workerId and result evidence. CodeTerminal-bound tasks are handled by their execution environment.",
+    outputSchema, inputSchema: {
+      action: z.enum(["claim", "resolve"]), projectId: z.string().min(1), ...claimTaskInstructionSchema.shape,
+      result: resolveTaskInstructionSchema.shape.result.optional(),
+    },
+  }, ({ action, projectId, ...input }) => withApp(app => action === "claim"
+    ? app.claimTaskInstruction(projectId, claimTaskInstructionSchema.parse(input))
+    : app.resolveTaskInstruction(projectId, resolveTaskInstructionSchema.parse(input))));
+
+  if (legacyTools) register("task_instruction_claim", {
+    description: "Claim a Web pipeline instruction from the project queue, or supply taskId for follow-ups on your current task. Keep the same unique workerId on retries. A null result means no eligible instruction. Instructions addressed to a CodeTerminal session are delivered by its runner.",
+    inputSchema: { projectId: z.string().min(1), ...claimTaskInstructionSchema.shape }, outputSchema,
+  }, ({ projectId, ...input }) => withApp(app => app.claimTaskInstruction(projectId, input)));
+
+  if (legacyTools) register("task_instruction_resolve", {
+    description: "Record the actual result or evidence for your claimed pipeline instruction. Retry with the same workerId and identical result. The task keeps its own acceptance workflow.",
+    inputSchema: { projectId: z.string().min(1), ...resolveTaskInstructionSchema.shape }, outputSchema,
+  }, ({ projectId, ...input }) => withApp(app => app.resolveTaskInstruction(projectId, input)));
+
+  register("task_list", {
     description: "List persistent tasks for a project by status.",
     outputSchema,
     inputSchema: {
@@ -464,14 +535,14 @@ export function createMcpServer(): McpServer {
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId, status, limit }) => withApp((app) => app.tasks(projectId, status, limit)));
 
-  server.registerTool("task_query", {
+  register("task_query", {
     description: "Page through tasks in one or all projects. Stage filters only unfinished tasks; missing legacy stages match untriaged. Returns project provenance and partial-read warnings; archived projects are excluded by default.",
     outputSchema,
     inputSchema: taskQuerySchema.shape,
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, (input) => withApp((app) => app.queryTasks(input)));
 
-  server.registerTool("task_history", {
+  register("task_history", {
     description: "Read task snapshots newest first with pagination. The newest event sequence is expectedRevision for reopen/complete/cancel. Legacy migration snapshots do not reconstruct earlier history.",
     outputSchema,
     inputSchema: {
@@ -482,7 +553,7 @@ export function createMcpServer(): McpServer {
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId, taskId, limit, offset }) => withApp((app) => app.taskHistory(projectId, taskId, { limit, offset })));
 
-  server.registerTool("task_complete", {
+  register("task_complete", {
     description: "Flush pending index changes, then complete only with a final conclusion, no next actions/blockers, passed acceptance criteria with evidence and passing latest results for each verification command. Supply expectedRevision to reject stale writes; otherwise keep the task unfinished.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1), taskId: z.string().min(1), expectedRevision:z.number().int().min(0).optional() },
@@ -492,14 +563,14 @@ export function createMcpServer(): McpServer {
     return app.completeTask(projectId, taskId, undefined, { source: "mcp", ...(expectedRevision !== undefined ? {expectedRevision} : {}) });
   }));
 
-  server.registerTool('task_reopen', {
+  register('task_reopen', {
     description: 'Reopen a closed task into acceptance with a reason and a pending criterion, preserving original completion history. Read the newest task_history sequence as expectedRevision; reuse requestId and the identical payload for retries.',
     outputSchema, inputSchema: { projectId:z.string().min(1), taskId:z.string().min(1), reason:z.string().trim().min(1).max(2000),
       requestId:z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:/-]+$/), expectedRevision:z.number().int().min(0) },
     annotations: { idempotentHint:true },
   }, ({projectId,taskId,reason,requestId,expectedRevision}) => withApp(app => app.reopenTask(projectId,taskId,reason,{source:'mcp',requestId,expectedRevision})));
 
-  server.registerTool("task_cancel", {
+  register("task_cancel", {
     description: "Flush managed project changes, then cancel an in-progress task while retaining its checkpoint.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1), taskId: z.string().min(1), expectedRevision:z.number().int().min(0).optional() },
@@ -509,28 +580,28 @@ export function createMcpServer(): McpServer {
     return app.cancelTask(projectId, taskId, { source: "mcp", ...(expectedRevision !== undefined ? {expectedRevision} : {}) });
   }));
 
-  server.registerTool("project_health", {
+  register("project_health", {
     description: "Report source, chunk, symbol-coverage, memory, task, and latest index-run health for a project.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1) },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId }) => withApp((app) => app.healthOverview(projectId)));
 
-  server.registerTool("project_doctor", {
+  register("project_doctor", {
     description: "Check database integrity, derived search indexes, source presence, stale memory, and pending candidates.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1), repair: z.boolean().default(false) },
     annotations: { idempotentHint: true },
   }, ({ projectId, repair }) => withApp(async (app) => withBriefProtection(await app.doctor(projectId, repair))));
 
-  server.registerTool("project_storage", {
+  register("project_storage", {
     description: "Inspect project database, WAL, free-page space, row counts, and automatic maintenance settings. Recent cleanups and index runs are short summaries; saved process logs and error text are in the Web workbench.",
     outputSchema,
     inputSchema: { projectId: z.string() },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId }) => withApp((app) => app.storageOverview(projectId)));
 
-  server.registerTool("project_cleanup", {
+  register("project_cleanup", {
     description: "Preview by default; explicitly confirm to prune old index logs and compact SQLite. Preserves all memories, tasks, candidates and current indexes. The first compaction rewrites the file and may take time on large databases; afterwards free pages are reclaimed in short steps. Listed runs are short summaries without process logs or error text.",
     outputSchema,
     inputSchema: {
@@ -543,21 +614,21 @@ export function createMcpServer(): McpServer {
     ...options, ...(confirmProjectId ? { confirmProjectId } : {}),
   }))));
 
-  server.registerTool("project_maintenance_configure", {
+  register("project_maintenance_configure", {
     description: "Enable or disable per-project automatic database cleanup after indexing. Enabled by default; preserves memories, tasks, candidates and current indexes.",
     outputSchema,
     inputSchema: { projectId: z.string(), ...maintenancePolicySchema.shape },
     annotations: { idempotentHint: true },
   }, ({ projectId, ...policy }) => withApp((app) => app.setMaintenanceSettings(projectId, policy)));
 
-  server.registerTool("project_backup", {
+  register("project_backup", {
     description: "Create a consistent online SQLite backup at a new absolute destination path.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1), destination: z.string().min(1) },
     annotations: { idempotentHint: false, openWorldHint: true },
   }, ({ projectId, destination }) => withApp((app) => app.backup(projectId, destination)));
 
-  server.registerTool("project_backup_encrypted", {
+  register("project_backup_encrypted", {
     description: "Create an AES-256-GCM project backup using a passphrase from a named environment variable.",
     outputSchema,
     inputSchema: {
@@ -570,7 +641,7 @@ export function createMcpServer(): McpServer {
     app.encryptedBackup(projectId, destination, passphraseEnv)
   )));
 
-  server.registerTool("project_export", {
+  register("project_export", {
     description: "Export project memories, candidates, tasks, symbols, relations, and a manifest as JSONL files.",
     outputSchema,
     inputSchema: { projectId: z.string().min(1), outputDirectory: z.string().min(1) },
@@ -578,28 +649,33 @@ export function createMcpServer(): McpServer {
   }, ({ projectId, outputDirectory }) => withApp((app) => app.export(projectId, outputDirectory)));
 
   registerResources(server);
-  server.registerTool("sync_status", {
+  register("sync_status", {
     description: "Inspect local sync identity, pending events, rule outbox and unresolved conflicts.", outputSchema,
     inputSchema: { projectId: z.string().min(1) }, annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId }) => withApp(app => app.syncStatus(projectId)));
-  server.registerTool("sync_push", {
+  register("sync_transfer", {
+    description: "Push pending encrypted events to the configured sync space or pull and replay remote events. Choose a direction explicitly.",
+    outputSchema, inputSchema: { projectId: z.string().min(1), direction: z.enum(["push", "pull"]) },
+    annotations: { openWorldHint: true, idempotentHint: true },
+  }, ({ projectId, direction }) => withApp(app => direction === "push" ? app.syncPush(projectId) : app.syncPull(projectId)));
+  if (legacyTools) register("sync_push", {
     description: "Encrypt and push pending events to the configured sync space; local edits remain queued on failure.", outputSchema,
     inputSchema: { projectId: z.string().min(1) }, annotations: { openWorldHint: true, idempotentHint: true },
   }, ({ projectId }) => withApp(app => app.syncPush(projectId)));
-  server.registerTool("sync_pull", {
+  if (legacyTools) register("sync_pull", {
     description: "Authenticate and replay remote events into the configured project, preserving concurrent conflicts.", outputSchema,
     inputSchema: { projectId: z.string().min(1) }, annotations: { openWorldHint: true, idempotentHint: true },
   }, ({ projectId }) => withApp(app => app.syncPull(projectId)));
-  server.registerTool("sync_conflicts", {
+  register("sync_conflicts", {
     description: "List unresolved local sync conflicts with all competing event versions.", outputSchema,
     inputSchema: { projectId: z.string().min(1) }, annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId }) => withApp(app => app.syncConflicts(projectId)));
-  server.registerTool("sync_resolve", {
+  register("sync_resolve", {
     description: "Resolve a sync conflict by explicitly choosing an event; records a new event descending from all current versions.", outputSchema,
     inputSchema: { projectId: z.string().min(1), table: z.enum(SYNC_TABLES), entity: z.string().min(1), chosenEventId: z.string().min(1) },
     annotations: { readOnlyHint: false, idempotentHint: false },
   }, ({ projectId, table, entity, chosenEventId }) => withApp(app => app.resolveSyncConflict(projectId, table, entity, chosenEventId)));
-  server.registerTool("project_backup_remote", {
+  register("project_backup_remote", {
     description: "Encrypt and upload a knowledge snapshot to an explicitly configured S3 target. Code indexes excluded; selected user rules only.",
     outputSchema, inputSchema: { projectId: z.string().min(1), remoteName: z.string().min(1),
       userMemoryIds: z.array(z.string().min(1)).max(1000).optional(), includeSourceExcerpts: z.boolean().default(false) },
@@ -607,7 +683,7 @@ export function createMcpServer(): McpServer {
   }, ({ projectId, remoteName, userMemoryIds, includeSourceExcerpts }) => withApp(app => app.backupRemote(projectId, remoteName, {
     includeSourceExcerpts, ...(userMemoryIds ? { userMemoryIds } : {}),
   })));
-  server.registerTool("project_restore_remote", {
+  register("project_restore_remote", {
     description: "Download, authenticate and stage a remote knowledge snapshot in a new allowed directory. Does not replace registered projects or apply personal rules.",
     outputSchema, inputSchema: { remoteName: z.string().min(1), key: z.string().min(1), directory: z.string().min(1) },
     annotations: { readOnlyHint: false, idempotentHint: false, openWorldHint: true },
@@ -678,6 +754,12 @@ function registerPrompts(server: McpServer): void {
   }));
 }
 
+function inboxHint(app: ProjectContextApp, projectId: string, taskId?: string) {
+  const pending = app.pendingTaskInstructionCount(projectId, taskId);
+  return pending ? { instructionInbox: { pending, claimTool: "task_instruction", action: "claim",
+    note: "Session-bound work is delivered separately. Claim project queue work with your stable workerId." } } : {};
+}
+
 async function withApp(callback: (app: ProjectContextApp) => unknown | Promise<unknown>) {
   let app: ProjectContextApp | undefined;
   try {
@@ -741,7 +823,8 @@ function errorResponse(error: unknown) {
 }
 
 async function main(): Promise<void> {
-  const server = createMcpServer();
+  const args = process.argv.slice(2);
+  const server = createMcpServer({ legacyTools: args.includes("--legacy-tools"), development: args.includes("--development-tools") });
   await server.connect(new StdioServerTransport());
   console.error("Project Context MCP server running on stdio");
   void reportStoppedServers();

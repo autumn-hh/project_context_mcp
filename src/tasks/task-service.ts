@@ -143,6 +143,9 @@ export function completeTask(
     }
     const finalCheckpoint = checkpoint ? mergeCheckpoint(current.checkpoint, checkpoint) : current.checkpoint;
     const issues = completionIssues(finalCheckpoint);
+    if (db.prepare("SELECT 1 FROM task_instructions WHERE task_id = ? AND status IN ('pending', 'claimed') LIMIT 1").get(taskId)) {
+      issues.push('仍有未处理的下发指令，请先领取并回写处理结果。');
+    }
     if (issues.length) throw new ProjectContextError('TASK_ACCEPTANCE_REQUIRED', issues.join(' '));
     const timestamp = nowIso();
     if (checkpoint) {
@@ -239,6 +242,8 @@ export function cancelTask(db: SqliteDatabase, taskId: string, options: Pick<Tas
     const timestamp = nowIso();
     db.prepare("UPDATE tasks SET status = 'cancelled', updated_at = ?, completed_at = ? WHERE id = ?")
       .run(timestamp, timestamp, taskId);
+    db.prepare("UPDATE task_instructions SET status = 'cancelled', resolved_at = ? WHERE task_id = ? AND status IN ('pending', 'claimed')")
+      .run(timestamp, taskId);
     const task = getTask(db, taskId);
     appendEvent(db, task, "cancelled", source);
     return task;
@@ -256,7 +261,7 @@ export function getTask(db: SqliteDatabase, taskId: string): TaskRecord {
   return mapTask(row);
 }
 
-function checkRevision(db: SqliteDatabase, taskId: string, revision?: number): void {
+export function checkRevision(db: SqliteDatabase, taskId: string, revision?: number): void {
   if (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 0
     || revision !== db.prepare('SELECT COALESCE(MAX(sequence),0) FROM task_events WHERE task_id=?').pluck().get(taskId))) {
     throw new ProjectContextError('TASK_UPDATE_CONFLICT', '任务已更新，请刷新并核对最新内容后再操作。');
@@ -296,6 +301,12 @@ export function listTaskHistory(
 function appendEvent(db: SqliteDatabase, task: TaskRecord, kind: TaskEventKind, source: string): void {
   db.prepare("INSERT INTO task_events (task_id, kind, recorded_at, source, snapshot_json) VALUES (?, ?, ?, ?, ?)")
     .run(task.id, kind, nowIso(), source, JSON.stringify(task));
+}
+
+/** Advance the task revision together with a change to its dispatch records. */
+export function recordTaskActivity(db: SqliteDatabase, taskId: string, source: string): void {
+  db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(nowIso(), taskId);
+  appendEvent(db, getTask(db, taskId), "checkpoint", source);
 }
 
 function validateIdentifier(value: string, name: string, maximum: number): string {

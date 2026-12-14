@@ -353,13 +353,13 @@ export class ProjectService {
     return databaseOccupancy(this.projectDatabasePath(projectId));
   }
 
-  projectDatabase(projectId: string): SqliteDatabase {
+  projectDatabase(projectId: string, options: { readonly?: boolean } = {}): SqliteDatabase {
     assertMigrationAccess(this.get(projectId).rootPath);
     const databasePath = this.projectDatabasePath(projectId);
     if (!existsSync(databasePath)) {
       throw new ProjectContextError("PROJECT_DATABASE_NOT_FOUND", `Project database does not exist: ${databasePath}`);
     }
-    const db = openDatabase(databasePath);
+    const db = options.readonly ? new Database(databasePath, { readonly: true, fileMustExist: true }) : openDatabase(databasePath);
     try {
       // Lightweight callers skip the global identity backfill. Still reject a misplaced
       // database before schema migration, without running integrity scans on every read.
@@ -373,7 +373,7 @@ export class ProjectService {
           );
         }
       }
-      migrateProject(db);
+      if (!options.readonly) migrateProject(db);
       return db;
     }
     catch (error) { db.close(); throw error; }

@@ -1,7 +1,7 @@
 import type { SqliteDatabase } from "./database.js";
 
 export const REGISTRY_SCHEMA_VERSION = 3;
-export const PROJECT_SCHEMA_VERSION = 11;
+export const PROJECT_SCHEMA_VERSION = 14;
 
 export function migrateRegistry(db: SqliteDatabase): void {
   migrate(db, "projects", [{ version: 1, sql: `
@@ -325,6 +325,69 @@ export function migrateProject(db: SqliteDatabase): void {
         AND NOT EXISTS (SELECT 1 FROM search_terms WHERE item = search_items.id);
       DELETE FROM legacy_search_ngrams WHERE term = OLD.term AND item_kind = OLD.item_kind AND item_id = OLD.item_id;
     END;
+    ` },
+    { version: 12, sql: `
+    CREATE TABLE IF NOT EXISTS task_instructions (
+      sequence INTEGER PRIMARY KEY,
+      id TEXT NOT NULL UNIQUE,
+      task_id TEXT NOT NULL REFERENCES tasks(id),
+      request_id TEXT NOT NULL UNIQUE,
+      request_session_url TEXT,
+      kind TEXT NOT NULL CHECK (kind IN ('task', 'followup')),
+      text TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'claimed', 'done', 'cancelled')),
+      worker_id TEXT,
+      result TEXT,
+      created_at TEXT NOT NULL,
+      claimed_at TEXT,
+      resolved_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS task_instructions_task_idx ON task_instructions(task_id, worker_id);
+    CREATE INDEX IF NOT EXISTS task_instructions_status_idx ON task_instructions(status, worker_id);
+    CREATE TABLE IF NOT EXISTS task_execution_links (
+      task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+      session_url TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      session_id TEXT NOT NULL
+    );
+    ` },
+    { version: 13, sql: `
+    CREATE INDEX IF NOT EXISTS task_execution_links_target_idx ON task_execution_links(project_id, session_id);
+    CREATE TABLE IF NOT EXISTS task_session_deliveries (
+      sequence INTEGER PRIMARY KEY,
+      delivery_id TEXT NOT NULL UNIQUE,
+      instruction_id TEXT NOT NULL REFERENCES task_instructions(id),
+      state TEXT NOT NULL CHECK (state IN ('reserved','started','unknown','retry','completed','failed','interrupted')),
+      turn_id TEXT,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS task_session_deliveries_instruction_idx ON task_session_deliveries(instruction_id, sequence);
+    CREATE UNIQUE INDEX IF NOT EXISTS task_session_deliveries_active_idx ON task_session_deliveries(instruction_id)
+      WHERE state <> 'retry';
+    ` },
+    { version: 14, sql: `
+    ALTER TABLE task_execution_links RENAME TO task_execution_links_v13;
+    CREATE TABLE task_execution_links (
+      task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+      session_url TEXT,
+      project_id TEXT NOT NULL,
+      session_id TEXT,
+      local_mode TEXT CHECK(local_mode IN ('new','existing')),
+      provision_id TEXT,
+      provision_until INTEGER,
+      CHECK ((local_mode IS NULL AND session_url IS NOT NULL AND session_id IS NOT NULL)
+          OR (local_mode IS NOT NULL AND session_url IS NULL AND project_id = 'local-codex'
+            AND (local_mode = 'new' OR session_id IS NOT NULL)))
+    );
+    INSERT INTO task_execution_links(task_id,session_url,project_id,session_id)
+      SELECT task_id,session_url,project_id,session_id FROM task_execution_links_v13;
+    DROP TABLE task_execution_links_v13;
+    CREATE INDEX task_execution_links_target_idx ON task_execution_links(project_id, session_id);
+    CREATE TABLE IF NOT EXISTS task_instruction_local_requests (
+      instruction_id TEXT PRIMARY KEY REFERENCES task_instructions(id),
+      mode TEXT NOT NULL CHECK(mode IN ('new','existing')),
+      session_id TEXT
+    );
     ` },
   ]);
 }

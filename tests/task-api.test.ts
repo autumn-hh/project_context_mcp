@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, readFile, rename, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createServer, get, type IncomingHttpHeaders } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProjectContextApp } from "../src/core/app.js";
@@ -7,6 +8,9 @@ import { startUiServer, type UiServerHandle } from "../src/ui/server.js";
 import type { TaskCheckpoint } from "../src/tasks/task-service.js";
 import { exportProject } from "../src/maintenance/maintenance-service.js";
 import { ProjectService } from "../src/projects/project-service.js";
+import * as localCodex from "../src/tasks/local-codex.js";
+import * as daemon from "../src/tasks/codex-daemon.js";
+import { ProjectContextError } from "../src/shared/errors.js";
 import { completedFixture, fixtureAcceptance } from './helpers/task-acceptance.js';
 
 describe("complete task browsing and history API", () => {
@@ -18,7 +22,7 @@ describe("complete task browsing and history API", () => {
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), "context-task-api-"));
-    previous = Object.fromEntries(["PROJECT_CONTEXT_HOME", "PROJECT_CONTEXT_ALLOWED_ROOTS", "PROJECT_CONTEXT_ALLOWED_OUTPUT_ROOTS"]
+    previous = Object.fromEntries(["PROJECT_CONTEXT_HOME", "PROJECT_CONTEXT_ALLOWED_ROOTS", "PROJECT_CONTEXT_ALLOWED_OUTPUT_ROOTS", "CODE_TERMINAL_ADDR", "CODE_TERMINAL_PUBLIC_ORIGIN", "CODE_TERMINAL_STATE"]
       .map(key => [key, process.env[key]]));
     process.env.PROJECT_CONTEXT_HOME = join(root, "memory");
     process.env.PROJECT_CONTEXT_ALLOWED_ROOTS = root;
@@ -52,6 +56,185 @@ describe("complete task browsing and history API", () => {
   function request(path: string, method = "GET") {
     return fetch(`${ui.url}${path}`, { method, headers: { Cookie: cookie, Origin: ui.url, "X-Project-Context-UI": "1" } });
   }
+
+  it("opens the bound thread through the Web Workbench registry without changing or forwarding the instruction", async () => {
+    const p = await project("workspace");
+    const other = await project("unrelated");
+    const webProject = "370e229e-d2ea-4c66-95ef-fa648b5745fb";
+    const sessionId = "ebe5b43a-b77e-45e9-b0ff-338e515db8a7";
+    vi.spyOn(daemon, "connectCodexDaemon").mockRejectedValue(new Error("fixture offline"));
+    const task = app.dispatchTask(p.id, { requestId: "bound", text: "private task instruction",
+      localExecution: { mode: "existing", sessionId } });
+    const before = app.taskDetail(p.id, task.taskId);
+    const unbound = app.startTask(p.id, "unbound");
+    const base = `/api/projects/${p.id}/tasks/`;
+    const link = base + task.taskId + "/workbench-session";
+
+    const projects = [{ id: "03b5e470-8b4f-4840-b670-5bef8a4adfa1", path: other.rootPath }, { id: webProject, path: p.rootPath }];
+    delete process.env.CODE_TERMINAL_PUBLIC_ORIGIN;
+    let requireWorkbenchLogin = false;
+    const lookups: Array<{ method?: string; url?: string; headers: IncomingHttpHeaders; body: string }> = [];
+    const workbench = createServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      lookups.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() });
+      if (requireWorkbenchLogin) { res.writeHead(401).end(); return; }
+      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ projects }));
+    });
+    await new Promise<void>(resolve => workbench.listen(0, "127.0.0.1", resolve));
+    const port = (workbench.address() as { port: number }).port;
+    process.env.CODE_TERMINAL_ADDR = "127.0.0.1:" + port;
+    const navigation = { "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document" };
+    // node:http preserves browser navigation metadata and does not follow redirects with the test cookie.
+    const visit = (path: string, headers: Record<string, string>) => new Promise<{
+      status: number; headers: IncomingHttpHeaders; body: string;
+    }>((resolve, reject) => {
+      get(ui.url + path, { headers }, response => {
+        let body = "";
+        response.setEncoding("utf8").on("data", chunk => { body += chunk; });
+        response.on("end", () => resolve({ status: response.statusCode!, headers: response.headers, body }));
+        response.on("error", reject);
+      }).on("error", reject);
+    });
+    try {
+      const anonymous = await visit(link, navigation);
+      expect(anonymous.status).toBe(401);
+      expect(anonymous.headers["content-type"]).toContain("application/json");
+      for (const metadata of [{ "Sec-Fetch-Site": "cross-site" }, { "Sec-Fetch-Mode": "cors" }, { "Sec-Fetch-Dest": "iframe" }]) {
+        const denied = await visit(link, { ...navigation, Cookie: cookie, ...metadata });
+        expect(denied.status).toBe(403);
+        expect(denied.headers["content-type"]).toContain("application/json");
+      }
+      expect((await visit(base + task.taskId, { ...navigation, Cookie: cookie })).status).toBe(403);
+      expect(lookups).toHaveLength(0);
+
+      const attempts = [
+        await visit(link + "?url=https://example.invalid/&projectId=wrong&sessionId=wrong", { ...navigation, Cookie: cookie }),
+        await visit(link, { Cookie: cookie, Origin: ui.url, "X-Project-Context-UI": "1" }),
+      ];
+      for (const attempt of attempts) {
+        expect(attempt.status).toBe(302);
+        const target = new URL(attempt.headers.location!);
+        expect(target.origin).toBe("http://localhost:" + port);
+        expect(target.pathname).toBe("/");
+        expect(Array.from(target.searchParams.entries()).sort()).toEqual([["projectId", webProject], ["sessionId", sessionId]]);
+        expect(target.hash).toBe("");
+      }
+      // The HTTPS gateway has its own login. Resolve its registry locally and only expose the bound IDs.
+      requireWorkbenchLogin = true;
+      process.env.CODE_TERMINAL_STATE = join(root, "workbench-state.json");
+      await writeFile(process.env.CODE_TERMINAL_STATE, JSON.stringify({ projects }));
+      process.env.CODE_TERMINAL_PUBLIC_ORIGIN = "https://workbench.example:8443/";
+      const external = await visit(link, { ...navigation, Cookie: cookie, "X-Forwarded-Host": "other.example" });
+      expect(external.status).toBe(302);
+      expect(external.headers.location).toBe("https://workbench.example:8443/?projectId=" + webProject + "&sessionId=" + sessionId);
+      for (const invalid of ["http://workbench.example", "https://localhost:8787", "https://127.1", "https://[::1]",
+        "https://user:password@workbench.example", "https://workbench.example/?token=secret", "https://workbench.example/#token=secret"]) {
+        process.env.CODE_TERMINAL_PUBLIC_ORIGIN = invalid;
+        const failure = await visit(link, { ...navigation, Cookie: cookie });
+        expect(failure.status).toBe(400);
+        expect(failure.headers.location).toBeUndefined();
+        expect(failure.body).not.toContain("secret");
+      }
+      delete process.env.CODE_TERMINAL_PUBLIC_ORIGIN;
+      requireWorkbenchLogin = false;
+      const noSession = await visit(base + unbound.id + "/workbench-session", { ...navigation, Cookie: cookie });
+      projects.pop();
+      const noProject = await visit(link, { ...navigation, Cookie: cookie });
+      for (const failure of [noSession, noProject]) {
+        expect(failure.status).toBeGreaterThanOrEqual(400);
+        expect(failure.status).toBeLessThan(500);
+        expect(failure.headers["content-type"]).toContain("text/plain");
+        expect(failure.body).toMatch(/会话|项目/);
+      }
+      expect(lookups.length).toBeGreaterThan(0);
+      for (const lookup of lookups) {
+        expect(lookup).toMatchObject({ method: "GET", url: "/api/load_state", body: "" });
+        expect(lookup.headers.cookie).toBeUndefined();
+        expect(lookup.headers["x-project-context-ui"]).toBeUndefined();
+        expect(JSON.stringify(lookup.headers)).not.toContain("private task instruction");
+      }
+      expect(app.taskDetail(p.id, task.taskId)).toEqual(before);
+    } finally {
+      await new Promise<void>(resolve => { workbench.closeAllConnections(); workbench.close(() => resolve()); });
+    }
+  });
+
+  it("authenticates conversation previews and resolves their workspace from the project registry", async () => {
+    const p = await project("preview");
+    const id = "2e1c88c0-3aa6-4d99-a932-b67b06f5f203";
+    const path = `/api/projects/${p.id}/local-sessions/${id}/preview`;
+    const page = { id, title: "测试会话", updatedAt: 123, status: "notLoaded",
+      messages: [{ role: "user" as const, text: "上次的要求" }], nextCursor: null };
+    const preview = vi.spyOn(localCodex, "readLocalExecutionSessionPreview").mockResolvedValue(page);
+    expect((await fetch(ui.url + path, { headers: { "X-Project-Context-UI": "1" } })).status).toBe(401);
+    expect((await request(path.replace(id, "invalid"))).status).toBe(400);
+    expect((await request(path + "?cursor=")).status).toBe(400);
+    expect(preview).not.toHaveBeenCalled();
+    const response = await request(path + "?cursor=older");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual(page);
+    expect(preview).toHaveBeenCalledWith(p.rootPath, id, "older");
+  });
+
+  it("discovers only the selected project's sessions, verifies the target on first dispatch and replays a saved receipt offline", async () => {
+    const p = await project("local-dispatch");
+    const base = `/api/projects/${p.id}`;
+    const sessionId = "1e5103c5-bdd4-4ae8-893a-e3fb37f608c3";
+    vi.spyOn(daemon, "connectCodexDaemon").mockRejectedValue(new Error("fixture offline"));
+    const list = vi.spyOn(localCodex, "listLocalExecutionSessions").mockResolvedValue({ available: true, sessions: [] });
+    const validate = vi.spyOn(localCodex, "validateLocalExecutionSession").mockResolvedValue(undefined);
+    const post = (body: unknown, path = base + "/tasks/dispatch") => fetch(ui.url + path, {
+      method: "POST", headers: { Cookie: cookie, Origin: ui.url, "X-Project-Context-UI": "1", "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    expect((await fetch(ui.url + base + "/local-sessions", { headers: { "X-Project-Context-UI": "1" } })).status).toBe(401);
+    expect(list).not.toHaveBeenCalled();
+    expect(await (await request(base + "/local-sessions")).json()).toEqual({ available: true, sessions: [] });
+    expect(list).toHaveBeenCalledWith(p.rootPath);
+    const body = { requestId: "local-1", text: "Run locally", localExecution: { mode: "existing", sessionId } };
+    const saved = await (await post(body)).json();
+    expect(saved.instruction.status).toBe("pending");
+    expect(validate).toHaveBeenCalledWith(p.rootPath, sessionId);
+    validate.mockRejectedValue(new ProjectContextError("LOCAL_SESSION_NOT_FOUND", "unavailable"));
+    expect((await (await post(body)).json()).taskId).toBe(saved.taskId);
+    expect(validate).toHaveBeenCalledTimes(1);
+    expect((await post({ ...body, requestId: "other" })).status).toBe(404);
+    const first = await (await post({ requestId: "queue", text: "Already in queue" })).json();
+    const path = base + "/tasks/" + first.taskId;
+    const old = await (await request(path)).json();
+    expect((await post({ expectedRevision: old.revision, localExecution: { mode: "new" } }, path + "/session")).status).toBe(200);
+    expect(await (await request(path)).json()).toMatchObject({ localExecution: { mode: "new" } });
+    expect((await post({ expectedRevision: old.revision, localExecution: { mode: "new" }, sessionUrl: null }, path + "/session")).status).toBe(400);
+  });
+
+  it("posts Web instructions to the selected project, preserves retries and validates session links", async () => {
+    const target = await project("dispatch"), other = await project("other");
+    const collection = `/api/projects/${target.id}/tasks`;
+    const post = (path: string, data: unknown, authenticated = true) => fetch(ui.url + path, {
+      method: "POST", headers: { Origin: ui.url, "X-Project-Context-UI": "1", "Content-Type": "application/json",
+        ...(authenticated ? { Cookie: cookie } : {}) }, body: JSON.stringify(data),
+    });
+    const sessionUrl = "http://localhost:8789/?projectId=de0a382e-82d5-48b4-96cb-7b0ea8278121&sessionId=07f7c484-c3f7-4f47-a8bc-a0686b0f8c2c";
+    const targetTask = { text: "检查流水线", requestId: "web-1", sessionUrl };
+    expect((await post(collection + "/dispatch", targetTask, false)).status).toBe(401);
+    for (const invalid of [sessionUrl + "#token=secret", sessionUrl + "&cmd=bad", "javascript:run()"]) {
+      expect((await post(collection + "/dispatch", { ...targetTask, sessionUrl: invalid })).status).toBe(400);
+    }
+    const first = await (await post(collection + "/dispatch", targetTask)).json();
+    expect(first.instruction.status).toBe("pending");
+    expect((await (await post(collection + "/dispatch", targetTask)).json()).taskId).toBe(first.taskId);
+    expect((await post(`/api/projects/${other.id}/tasks/${first.taskId}/instructions`, { text: "x", requestId: "new" })).status).toBe(404);
+    const path = collection + "/" + first.taskId;
+    expect((await post(path + "/instructions", { text: "补测", requestId: "web-2" })).status).toBe(200);
+    const details = await (await request(path)).json();
+    expect(details.sessionUrl).toBe(sessionUrl);
+    expect(details.instructions.map((i: { text: string }) => i.text)).toEqual(["补测", "检查流水线"]);
+    expect(app.claimTaskInstruction(target.id, { taskId: first.taskId, workerId: "another-agent" })).toBeNull();
+    expect((await post(path + "/session", { expectedRevision: details.revision, sessionUrl: null })).status).toBe(200);
+    app.archiveProject(target.id);
+    expect((await post(collection + "/dispatch", { text: "x", requestId: "archived" })).ok).toBe(false);
+  });
 
   it("starts task browsing without global maintenance or rules and returns bounded summaries with separate full details", async () => {
     const target = await project("large-checkpoint");

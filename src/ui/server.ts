@@ -18,6 +18,11 @@ import { DEFAULT_WATCH_DEBOUNCE_MS } from "../indexing/watch-service.js";
 import { MigrationJobs } from "./migration-jobs.js";
 import { IndexPreviewJobs } from "./index-preview-jobs.js";
 import { taskQuerySchema } from "../tasks/task-query.js";
+import { dispatchTaskSchema, localExecutionSchema, localSessionIdSchema } from "../tasks/task-dispatch.js";
+import { listLocalExecutionSessions, localExecutionConnectionStatus, readLocalExecutionSessionPreview, readLocalExecutionSessionStatus, validateLocalExecutionSession } from "../tasks/local-codex.js";
+import { taskSessionUrlSchema } from "../tasks/task-session-link.js";
+import { workbenchSessionUrl } from "../tasks/workbench-session.js";
+import { notifySessionExecutor, startSessionExecutor } from "../tasks/session-executor.js";
 import { taskWorkflowSchema } from '../tasks/task-workflow.js';
 import { SYNC_TABLES } from "../storage/sync/event-store.js";
 import { TeamService } from "../team/team-service.js";
@@ -37,6 +42,13 @@ import {
 } from "../team/remote-client.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
+const webInstructionSchema = dispatchTaskSchema.pick({ text: true, requestId: true }).strict();
+const bindingRevision = z.number().int().nonnegative();
+const sessionBindingSchema = z.union([
+  z.object({ sessionUrl: taskSessionUrlSchema.nullable(), expectedRevision: bindingRevision }).strict(),
+  z.object({ localExecution: localExecutionSchema, expectedRevision: bindingRevision }).strict(),
+]);
+const webDispatchSchema = dispatchTaskSchema.omit({ taskId: true });
 const retentionDaysSchema = z.number().int().min(1).max(3650);
 const cleanupInputSchema = z.object({
   dryRun: z.boolean().default(true),
@@ -112,13 +124,14 @@ export async function startUiServer(options: {
     throw new ProjectContextError("UI_START_FAILED", "Unable to determine the local UI port.");
   }
   expectedOrigin = `http://127.0.0.1:${address.port}`;
+  const stopSessionExecutor = startSessionExecutor();
   const launchUrl = `${expectedOrigin}/#token=${encodeURIComponent(sessionToken)}`;
   if (options.openBrowser !== false) openBrowser(launchUrl);
   return {
     url: expectedOrigin,
     launchUrl,
     port: address.port,
-    close: async () => { await indexPreviews.close(); await migrationJobs.wait(); return new Promise<void>((resolve, reject) => {
+    close: async () => { await stopSessionExecutor(); await indexPreviews.close(); await migrationJobs.wait(); return new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve());
       server.closeAllConnections();
     }); },
@@ -149,7 +162,12 @@ async function routeRequest(
     if (request.method === "GET" && url.pathname === "/app.js") return sendAsset(response, "text/javascript; charset=utf-8", UI_JS);
     if (request.method === "GET" && url.pathname === "/favicon.ico") { response.writeHead(204); response.end(); return; }
 
-    if (!validApiOrigin(request, expectedOrigin)) {
+    const workbenchMatch = request.method === "GET" && url.pathname.match(/^\/api\/projects\/([^/]+)\/tasks\/([^/]+)\/workbench-session$/);
+    // A normal link cannot set the API header. Allow same-origin document navigation for this read-only route only.
+    const workbenchNavigation = workbenchMatch && request.headers["sec-fetch-site"] === "same-origin" &&
+      request.headers["sec-fetch-mode"] === "navigate" && request.headers["sec-fetch-dest"] === "document" &&
+      (!request.headers.origin || request.headers.origin === expectedOrigin);
+    if (!workbenchNavigation && !validApiOrigin(request, expectedOrigin)) {
       sendJson(response, 403, { code: "INVALID_ORIGIN", message: "Request origin is not authorized." });
       return;
     }
@@ -166,6 +184,23 @@ async function routeRequest(
     }
     if (!authenticated(request, sessionToken)) {
       sendJson(response, 401, { code: "AUTHENTICATION_REQUIRED", message: "Open the UI using the current launch address." });
+      return;
+    }
+
+    if (workbenchMatch) {
+      const app = await ProjectContextApp.create({ initializeProjects: false });
+      try {
+        const projectId = decodeSegment(workbenchMatch[1]!);
+        const task = app.taskDetail(projectId, decodeSegment(workbenchMatch[2]!));
+        if (!task.localExecution?.sessionId) throw new ProjectContextError("LOCAL_SESSION_NOT_FOUND", "此任务还没有绑定本机会话，请返回流水线查看执行环境。");
+        const url = await workbenchSessionUrl(app.projects.get(projectId).rootPath, task.localExecution.sessionId);
+        response.writeHead(302, { Location: url.href, "Cache-Control": "no-store" });
+        response.end();
+      } catch (error) {
+        response.writeHead(error instanceof ProjectContextError ? projectErrorStatus(error.code) : 500,
+          { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+        response.end(error instanceof ProjectContextError ? error.message : "暂时无法打开 Workbench，请返回流水线重试。");
+      } finally { app.close(); }
       return;
     }
 
@@ -498,6 +533,66 @@ async function routeRequest(
         : app.rejectCandidate(projectId, candidateId));
       return;
     }
+    const sessionsMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/local-sessions$/);
+    if (request.method === "GET" && sessionsMatch) {
+      const projectId = decodeSegment(sessionsMatch[1]!);
+      const connectionOnly = url.searchParams.get("view") === "connection";
+      await withApp(response, app => {
+        const root = activeExecutionRoot(app, projectId);
+        return connectionOnly ? localExecutionConnectionStatus() : listLocalExecutionSessions(root);
+      }, false);
+      return;
+    }
+    const previewMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/local-sessions\/([^/]+)\/(preview|status)$/);
+    if (request.method === "GET" && previewMatch) {
+      const projectId = decodeSegment(previewMatch[1]!);
+      const sessionId = localSessionIdSchema.parse(decodeSegment(previewMatch[2]!));
+      if (previewMatch[3] === "status") {
+        await withApp(response, app => readLocalExecutionSessionStatus(app.projects.get(projectId).rootPath, sessionId), false);
+        return;
+      }
+      const cursor = z.string().min(1).max(2048).optional().parse(url.searchParams.get("cursor") ?? undefined);
+      await withApp(response, app => readLocalExecutionSessionPreview(
+        app.projects.get(projectId).rootPath, sessionId, cursor,
+      ), false);
+      return;
+    }
+    const dispatchMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/tasks\/(?:dispatch|([^/]+)\/(instructions|session))$/);
+    if (request.method === "POST" && dispatchMatch) {
+      const projectId = decodeSegment(dispatchMatch[1]!);
+      const taskId = dispatchMatch[2] ? decodeSegment(dispatchMatch[2]) : undefined;
+      const body = await readJsonBody(request);
+      if (dispatchMatch[3] === "session" && taskId) {
+        const input = sessionBindingSchema.parse(body);
+        await withApp(response, async app => {
+          if ("sessionUrl" in input) return app.setTaskSessionUrl(projectId, taskId, input.sessionUrl, input.expectedRevision);
+          const root = activeExecutionRoot(app, projectId);
+          const current = app.taskDetail(projectId, taskId).localExecution;
+          if (current?.mode === input.localExecution.mode &&
+            (input.localExecution.mode === "new" || current.sessionId === input.localExecution.sessionId)) {
+            return { localExecution: current };
+          }
+          if (input.localExecution.mode === "existing") await validateLocalExecutionSession(root, input.localExecution.sessionId);
+          return app.setTaskLocalExecution(projectId, taskId, input.localExecution, input.expectedRevision);
+        }, false);
+      } else if (taskId) {
+        const input = webInstructionSchema.parse(body);
+        await withApp(response, app => app.dispatchTask(projectId, { ...input, taskId }), false);
+      } else {
+        const input = webDispatchSchema.parse(body);
+        await withApp(response, async app => {
+          if (input.localExecution?.mode === "existing") {
+            const root = activeExecutionRoot(app, projectId);
+            const receipt = app.findDispatchedTask(projectId, input);
+            if (receipt) return receipt;
+            await validateLocalExecutionSession(root, input.localExecution.sessionId);
+          }
+          return app.dispatchTask(projectId, input);
+        }, false);
+      }
+      notifySessionExecutor(projectId);
+      return;
+    }
     if (request.method === "GET" && url.pathname === "/api/tasks") {
       const input = taskQuerySchema.parse({
         projectId: url.searchParams.get("projectId") ?? undefined,
@@ -682,6 +777,12 @@ async function routeRequest(
   }
 }
 
+function activeExecutionRoot(app: ProjectContextApp, projectId: string) {
+  const project = app.projects.get(projectId);
+  if (project.archivedAt) throw new ProjectContextError("PROJECT_ARCHIVED", "请先恢复项目，再选择执行环境。");
+  return project.rootPath;
+}
+
 async function withApp(
   response: ServerResponse,
   callback: (app: ProjectContextApp) => unknown | Promise<unknown>,
@@ -782,7 +883,7 @@ function projectErrorStatus(code: string): number {
   if (code === "TEAM_FORBIDDEN" || code === "TEAM_SCOPE_FORBIDDEN") return 403;
   if (code === "TEAM_VERSION_CONFLICT" || code === "TASK_REQUEST_CONFLICT" || code === "TEAM_CONNECTION_CHANGED"
     || code === "KNOWLEDGE_VERSION_CONFLICT" || code === "KNOWLEDGE_STALE" || code === "KNOWLEDGE_REVIEW_STATE") return 409;
-  if (code === "INDEX_PREVIEW_BUSY" || code === "INDEX_PREVIEW_CLOSED") return 503;
+  if (code === "LOCAL_CODEX_OFFLINE" || code === "WORKBENCH_UNAVAILABLE" || code === "INDEX_PREVIEW_BUSY" || code === "INDEX_PREVIEW_CLOSED") return 503;
   if (code.startsWith("INDEX_PREVIEW_")) return 500;
   if (code.includes("NOT_FOUND")) return 404;
   if (code.includes("NOT_AUTHORIZED") || code.includes("NOT_ALLOWED")) return 403;

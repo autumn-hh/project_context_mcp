@@ -3,7 +3,7 @@ import {mkdtemp,mkdir,writeFile,rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join,resolve} from "node:path";
 import {ProjectContextApp} from "../src/core/app.js";
-import {configureEmbeddings,disableEmbeddings,rebuildEmbeddings,searchWithEmbeddings} from "../src/search/embeddings.js";
+import {configureEmbeddings,disableEmbeddings,rebuildEmbeddings,searchWithEmbeddings,semanticCodeHits} from "../src/search/embeddings.js";
 import {configureLsp,lspDefinition} from "../src/lsp/bridge.js";
 
 describe("optional retrieval and definition extensions",()=>{
@@ -26,6 +26,36 @@ describe("optional retrieval and definition extensions",()=>{
     app.setMemoryStatus(id,remembered.id,"deleted");expect((await searchWithEmbeddings(app,id,"轿车")).hits).toEqual([]);
     await disableEmbeddings(app,id);expect((await searchWithEmbeddings(app,id,"交通")).mode).toBe("lexical");
   });
+  it("requires local code opt-in and feeds only current code into files and budgeted context", async () => {
+    const path = join(root, "project", "events.ts");
+    await writeFile(path, "export function settle() { return true; }");
+    await app.index(id);
+    const config = await plugin('export async function embed(texts){ return texts.map(() => [1,0]); }');
+    const query = "收款回调";
+    await configureEmbeddings(app, id, config);
+    expect(await rebuildEmbeddings(app, id)).not.toHaveProperty("code");
+    expect(await semanticCodeHits(app, id, query)).toEqual([]);
+    await expect(configureEmbeddings(app, id, { ...config, exposure: "remote", allowRemote: true, includeCode: true })).rejects.toThrow(/local/);
+    await configureEmbeddings(app, id, { ...config, includeCode: true });
+    await rebuildEmbeddings(app, id);
+    expect((await rebuildEmbeddings(app, id)).code?.reused).toBe(1);
+    const semantic = await semanticCodeHits(app, id, query);
+    expect(semantic.map(hit => hit.source)).toEqual(["events.ts"]);
+    expect(app.findFiles(id, query, 1, semantic).files[0]?.reasons.join()).toContain("语义匹配");
+    const ctx = app.context(id, query, 1000, semantic);
+    expect(ctx.relevant.some(hit => hit.source === "events.ts")).toBe(true);
+    expect(ctx.budget.usedTokens).toBeLessThanOrEqual(1000);
+    await configureEmbeddings(app, id, { ...config, includeCode: true, model: "v2" });
+    expect(await semanticCodeHits(app, id, query)).toEqual([]);
+    await configureEmbeddings(app, id, { ...config, includeCode: true });
+    await writeFile(path, "export function different() { return false; }");
+    await app.index(id);
+    expect(await semanticCodeHits(app, id, query)).toEqual([]);
+    await rebuildEmbeddings(app, id);
+    await disableEmbeddings(app, id);
+    expect(await semanticCodeHits(app, id, query)).toEqual([]);
+  });
+
   it("requires remote consent and rejects invalid provider output without losing local search",async()=>{
     app.remember(id,{type:"fact",title:"durable",content:"local result",sourceKind:"user"});
     const config=await plugin('export async function embed(){return [[NaN,0]];}');

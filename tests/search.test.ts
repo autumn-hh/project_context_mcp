@@ -89,6 +89,91 @@ describe("project graph recall", () => {
     await rm(tempRoot, { recursive: true, force: true });
   });
 
+  it("ranks unique files by task and by literal path in context and file lookup", async () => {
+    await writeFile(join(projectRoot, "src", "order.ts"), "export function filterOrders(payTime: string) { return payTime; }\n");
+    const app = await ProjectContextApp.create();
+    try {
+      const { id } = await app.openProject(projectRoot);
+      await app.index(id);
+      const query = "帮我修改订单支付时间筛选";
+      const result = app.findFiles(id, query);
+      expect(result.files[0]).toMatchObject({ path: "src/order.ts", ranges: [{ startLine: 1 }] });
+      expect(new Set(result.files.map(file => file.path)).size).toBe(result.files.length);
+      expect(app.findFiles(id, "src\\order.ts", 1).files[0]?.reasons).toContain("完整路径匹配");
+      const context = app.context(id, query);
+      expect(context.relevant.filter(hit => hit.source === "src/order.ts")).toHaveLength(1);
+      expect(context.budget.usedTokens).toBeLessThanOrEqual(context.budget.requestedTokens);
+    } finally { app.close(); }
+  });
+
+  it("connects a mapped Vue field to a static request and Spring endpoint, then drops stale evidence", async () => {
+    const put = (file: string, content: string) => writeFile(join(projectRoot, "src", file), content);
+    await put("Page.vue", [
+      '<template><el-form-item label="入账日期"><input v-model="q.creditedOn" /></el-form-item></template>',
+      '<script setup lang="ts">',
+      'import { loadPage } from "./gateway";',
+      'function refresh() { loadPage(q); }',
+      '</script>',
+    ].join("\n"));
+    await put("gateway.ts", 'export function loadPage(q: unknown) { return axios.post("/ledger/list", q); }');
+    await put("Api.java", '@RequestMapping("/ledger")\nclass Api { LedgerService service;\n@PostMapping("/list")\nvoid list(@RequestBody Filter q){ service.fetch(q); } }');
+    await put("Filter.java", 'class Filter { String creditedOn; }');
+    await put("LedgerService.java", 'class LedgerService { void fetch(Filter q) {} }');
+    await put("Reader.java", 'class Reader { @GetMapping("/ledger/list") void read() {} }');
+    const app = await ProjectContextApp.create();
+    try {
+      const { id } = await app.openProject(projectRoot);
+      await app.index(id);
+      const task = "修改入账日期";
+      const result = app.findFiles(id, task);
+      const traced = result.files.filter(f => f.reasons.some(r => r.includes("POST /ledger/list")));
+      expect(traced.map(f => f.path).sort()).toEqual(["src/Api.java", "src/Filter.java", "src/LedgerService.java", "src/gateway.ts"]);
+      expect(app.context(id, task).relevant.some(hit => hit.source === "src/LedgerService.java")).toBe(true);
+      expect(app.findFiles(id, "GET /ledger/list", 1).files[0]?.path).toBe("src/Reader.java");
+      await rm(join(projectRoot, "src", "Api.java"));
+      await app.index(id);
+      expect(app.findFiles(id, task).files.flatMap(f => f.reasons).filter(r => r.includes("POST /ledger/list"))).toHaveLength(1);
+    } finally { app.close(); }
+  });
+
+  it("uses resolved reverse dependencies for file impact only", async () => {
+    const app = await ProjectContextApp.create();
+    try {
+      const { id } = await app.openProject(projectRoot);
+      await app.index(id);
+      const reasons = (query: string) => app.findFiles(id, query).files.find(f => f.path === "src/entry.ts")?.reasons ?? [];
+      expect(reasons("src/helper.ts 影响分析").some(r => r.includes("→ src/helper.ts"))).toBe(true);
+      expect(reasons("src/helper.ts").some(r => r.includes("→ src/helper.ts"))).toBe(false);
+    } finally { app.close(); }
+  });
+
+  it("uses local field evidence across files and explains module and test matches", async () => {
+    await mkdir(join(projectRoot, "src", "billing"));
+    await writeFile(join(projectRoot, "src", "form.vue"), '<template><el-form-item label="入账日期"><input v-model="q.creditedOn" /></el-form-item></template>');
+    await writeFile(join(projectRoot, "src", "billing", "query.ts"), "export function lookup(creditedOn: string) { return creditedOn; }");
+    await writeFile(join(projectRoot, "src", "billing", "query.test.ts"), "const creditedOn = '2026';");
+    const app = await ProjectContextApp.create();
+    try {
+      const { id } = await app.openProject(projectRoot);
+      await app.index(id);
+      const result = app.findFiles(id, "修改入账日期");
+      expect(result.mappings).toContainEqual({ term: "入账日期", identifier: "creditedOn", source: "src/form.vue", line: 1 });
+      expect(result.files.find(f => f.path === "src/billing/query.ts")).toMatchObject({ module: "billing", reasons: expect.arrayContaining([expect.stringContaining("src/form.vue#L1")]) });
+      expect(app.context(id, "修改入账日期").relevant.some(hit => hit.source === "src/billing/query.ts")).toBe(true);
+      expect(app.findFiles(id, "入账日期影响分析").files.find(f => f.path.endsWith("query.test.ts"))?.reasons).toContain("影响分析关联测试");
+    } finally { app.close(); }
+  });
+
+  it("uses export identifiers without returning ordinary module declarations", async () => {
+    await writeFile(join(projectRoot, "src", "report.ts"), "export function exportOrders() {}\n");
+    const app = await ProjectContextApp.create();
+    try {
+      const { id } = await app.openProject(projectRoot);
+      await app.index(id);
+      expect(app.findFiles(id, "导出").files.map(file => file.path)).toEqual(["src/report.ts"]);
+    } finally { app.close(); }
+  });
+
   it("keeps direct symbol hits ahead of graph-related results", async () => {
     const app = await ProjectContextApp.create();
     try {

@@ -28,7 +28,15 @@ Java、C、C++、C#、PHP 由 `src/code-intelligence/c-family-analyzer.ts` 按�
 
 ## Embedding 插件（P3-2）
 
-默认关闭；原 project_search、project_context 和 Web 搜索不改变。通过独立的 project_search_enhanced MCP 或 embeddings search 显式使用混合检索。无配置、无向量、缓存过期或提供器失败时返回原本地搜索结果，响应 mode/warning 说明降级。
+默认关闭。project_search_enhanced 和 embeddings search 可显式使用混合检索。无配置、无有效向量或提供器失败时返回本地结果，响应 mode/warning 说明降级。普通 project_search 和 Web 搜索保持原行为。
+
+### 可选代码向量
+
+为可信本地插件的 configure 命令追加 `--include-code`，再运行下方的 rebuild 命令。不能与 --remote 共用。插件将接收已索引的代码片段和查询文本。启用后，MCP 的 project_find_files 和 project_context 会用最多 20 个相似代码片段辅助文件排序和调用链定位，插件不可用时保留原有检索。语义候选不会扩大记忆适用范围。
+
+代码修改后先更新项目索引，再运行 embeddings rebuild。普通索引更新不会调用插件。每次重建最多处理 10000 个非空代码片段，按正文哈希和模型指纹复用向量，code.indexed 表示覆盖片段数，code.reused 包含跨文件去重。新片段在重建前仍可通过文本查找。失效关联不参与召回，孤立向量在下次成功重建时清除。代码向量按余弦相似度线性扫描，保留大于 0.2 的候选。更换权重或插件实现时请更新模型版本。
+
+运行 `npm test -- tests/semantic-eval.test.ts` 可复现离线对照。测试插件预设中英文对应关系，指标仅用于回归测试。
 
 插件是管理员明确指定的可信 JavaScript 模块，须在 allowedOutputRoots 内；不从仓库配置自动执行插件。插件与服务同进程运行，不是沙箱，local/remote 是管理员对插件行为的声明。不要启用未经审查的模块。模块导出以下接口，使用实际模型实现向量计算：
 

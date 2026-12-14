@@ -7,12 +7,16 @@ import { authorizeExistingPath } from "../security/path-policy.js";
 import { sha256 } from "../shared/ids.js";
 import { ProjectContextError } from "../shared/errors.js";
 import type { SearchHit } from "./search-service.js";
+import { hasCodeVectors, prepareCodeVectors, searchCodeVectors } from "./code-vectors.js";
+import { rrfMerge } from "./rank-fusion.js";
 
 export interface EmbeddingPlugin {
   embed(texts: string[], options: { model: string; signal: AbortSignal }): Promise<number[][]>;
 }
 const configSchema = z.object({ enabled:z.boolean(), modulePath:z.string(), model:z.string().min(1).max(200),
-  dimensions:z.number().int().min(1).max(4096), exposure:z.enum(["local","remote"]), allowRemote:z.boolean() }).strict();
+  dimensions:z.number().int().min(1).max(4096), exposure:z.enum(["local","remote"]), allowRemote:z.boolean(),
+  includeCode:z.boolean().optional() }).strict().refine(c => !c.includeCode || c.exposure === "local",
+    {message:"--include-code requires a trusted local plugin."});
 type Config=z.infer<typeof configSchema>;
 function configPath(app:ProjectContextApp,id:string) {app.projects.get(id); return join(app.storageRoot,"embeddings",id+".json");}
 async function readConfig(app:ProjectContextApp,id:string):Promise<Config|null> {
@@ -61,25 +65,49 @@ export async function rebuildEmbeddings(app:ProjectContextApp,id:string) {
       if(texts.some(text=>text.length>64000))throw new ProjectContextError("EMBEDDING_TEXT_LIMIT","An active memory exceeds the 64000-character embedding limit.");
       const encoded=await vectors(config,texts); batch.forEach((row,index)=>entries.push({id:row.id,hash:sha256(texts[index]!),vector:encoded[index]!}));
     }
+    const code = config.includeCode ? await prepareCodeVectors(db, fingerprint(config), config.dimensions,
+      texts => vectors(config, texts)) : undefined;
     db.exec("CREATE TABLE IF NOT EXISTS memory_embeddings(memory_id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,content_hash TEXT NOT NULL,vector_json TEXT NOT NULL)");
     db.transaction(()=>{db.prepare("DELETE FROM memory_embeddings").run();const put=db.prepare("INSERT INTO memory_embeddings VALUES(?,?,?,?)");
-      for(const entry of entries)put.run(entry.id,fingerprint(config),entry.hash,JSON.stringify(entry.vector));})();
-    return {indexed:entries.length,model:config.model,dimensions:config.dimensions,scope:"active project memories only"};
+      for(const entry of entries)put.run(entry.id,fingerprint(config),entry.hash,JSON.stringify(entry.vector));
+      code?.commit();
+    })();
+    return {indexed:entries.length,model:config.model,dimensions:config.dimensions,
+      ...(code ? {scope:"active project memories and indexed code",code:{indexed:code.indexed,reused:code.reused}}
+        : {scope:"active project memories only"})};
   } finally {db.close();}
 }
+// Only the explicitly enabled local plugin sees ordinary MCP file/context queries.
+export async function semanticCodeHits(app: ProjectContextApp, id: string, query: string): Promise<SearchHit[]> {
+  if (!query.trim() || query.length > 8000) return [];
+  try {
+    const config = await readConfig(app, id);
+    if (!config?.enabled || !config.includeCode) return [];
+    const db = app.projects.projectDatabase(id);
+    try {
+      const key = fingerprint(config);
+      if (!hasCodeVectors(db, key)) return [];
+      const [vector] = await vectors(config, [query]);
+      return searchCodeVectors(db, key, vector!, 20);
+    } finally { db.close(); }
+  } catch { return []; }
+}
+
 export async function searchWithEmbeddings(app:ProjectContextApp,id:string,query:string,limit=20):Promise<{hits:SearchHit[];mode:string;warning?:string}> {
   if(!Number.isInteger(limit)||limit<=0)return {hits:[],mode:"lexical"};
   limit=Math.min(100,limit);
-  const lexical=app.search(id,query,limit);
+  // Read lexical hits after any provider wait so replaced chunks cannot reappear through fusion.
+  const local = () => app.search(id,query,limit);
   try {
-    const config=await readConfig(app,id);if(!config?.enabled)return {hits:lexical,mode:"lexical"};
-    if(!query.trim()||query.length>8000)return {hits:lexical,mode:"lexical",warning:"Embedding query is empty or exceeds 8000 characters."};
+    const config=await readConfig(app,id);if(!config?.enabled)return {hits:local(),mode:"lexical"};
+    if(!query.trim()||query.length>8000)return {hits:local(),mode:"lexical",warning:"Embedding query is empty or exceeds 8000 characters."};
     const db=app.projects.projectDatabase(id);
     try {
-      if(!db.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_embeddings'").get())return {hits:lexical,mode:"lexical",warning:"Build the embedding cache first."};
+      if(!db.prepare("SELECT 1 FROM sqlite_master WHERE name='memory_embeddings'").get())return {hits:local(),mode:"lexical",warning:"Build the embedding cache first."};
       const rows=db.prepare("SELECT m.id,m.title,m.content,m.source_ref,e.content_hash,e.vector_json FROM memory_embeddings e JOIN memories m ON m.id=e.memory_id WHERE e.fingerprint=? AND m.status='active' LIMIT 5001").all(fingerprint(config)) as Array<{id:string;title:string;content:string;source_ref:string|null;content_hash:string;vector_json:string}>;
       const fresh=rows.filter(row=>sha256(row.title+"\n"+row.content)===row.content_hash).slice(0,5000);
-      if(!fresh.length)return {hits:lexical,mode:"lexical",warning:"Embedding cache is empty or stale; rebuild it."};
+      const withCode = config.includeCode && hasCodeVectors(db, fingerprint(config));
+      if(!fresh.length && !withCode)return {hits:local(),mode:"lexical",warning:"Embedding cache is empty or stale; rebuild it."};
       const vector=(await vectors(config,[query]))[0]!;
       // Recheck after the provider await: status/content may have changed meanwhile.
       const semantic:SearchHit[]=[];
@@ -89,10 +117,10 @@ export async function searchWithEmbeddings(app:ProjectContextApp,id:string,query
         const stored=validateVector(JSON.parse(row.vector_json),config.dimensions);const score=stored.reduce((sum,value,index)=>sum+value*vector[index]!,0);
         if(score>0.2)semantic.push({id:row.id,kind:"memory",title:row.title,content:row.content,source:row.source_ref,startLine:null,status:"active",score});
       }
+      if (withCode) semantic.push(...searchCodeVectors(db, fingerprint(config), vector, Math.max(limit, 20)));
       semantic.sort((a,b)=>b.score-a.score||a.id.localeCompare(b.id));
-      const merged=new Map<string,{hit:SearchHit;score:number}>();
-      for(const list of [lexical,semantic.slice(0,Math.max(limit,20))])list.forEach((hit,index)=>{const previous=merged.get(hit.id);merged.set(hit.id,{hit,score:(previous?.score??0)+1/(60+index+1)});});
-      return {mode:"hybrid",hits:[...merged.values()].sort((a,b)=>b.score-a.score||a.hit.id.localeCompare(b.hit.id)).slice(0,limit).map(item=>({...item.hit,score:item.score}))};
+      const merged = rrfMerge([{items:local()},{items:semantic.slice(0,Math.max(limit,20))}], hit => hit.id);
+      return {mode:"hybrid",hits:merged.slice(0,limit).map(({item,score})=>({...item,score}))};
     } finally {db.close();}
-  } catch {return {hits:lexical,mode:"lexical",warning:"Embedding provider unavailable or cache invalid; local search remains available."};}
+  } catch {return {hits:local(),mode:"lexical",warning:"Embedding provider unavailable or cache invalid; local search remains available."};}
 }

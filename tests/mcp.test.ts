@@ -57,7 +57,7 @@ describe("Project Context MCP", () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
       const tools = await client.listTools();
-      expect(tools.tools).toHaveLength(53);
+      expect(tools.tools).toHaveLength(51);
       for (const path of ['README.md', 'README.en.md', 'docs/project-introduction.md']) {
         const readme = await readFile(path, 'utf8');
         const heading = /^## MCP (?:工具|Tools).*$/m.exec(readme);
@@ -86,13 +86,17 @@ describe("Project Context MCP", () => {
       expect(object(opened).watch).toMatchObject({ projectId, debounceMs: 300, pending: false });
       await mkdir(join(projectRoot, "src"), { recursive: true });
       await writeFile(join(projectRoot, "src", "managed.ts"), "export const managedRefresh = 'fresh managed search';\n", "utf8");
+      const located = object(await call(client, "project_find_files", { projectId, query: "managed.ts", limit: 1 }));
+      expect(located.files).toMatchObject([{ path: "src/managed.ts", ranges: [{ startLine: 1 }] }]);
       const managedSearch = array(await call(client, "project_search", { projectId, query: "fresh managed search" }));
       expect(managedSearch).not.toHaveLength(0);
       await call(client, "project_list", {});
       await call(client, "project_update", { projectId, name: "MCP Project" });
-      await call(client, "project_watch_start", { projectId, initialIndex: false, debounceMs: 100 });
-      expect(array(await call(client, "project_watch_list", {}))).toHaveLength(1);
-      await call(client, "project_watch_stop", { projectId });
+      await call(client, "project_watch", { action: "start", projectId, initialIndex: false, debounceMs: 100 });
+      expect(array(await call(client, "project_watch", { action: "list" }))).toHaveLength(1);
+      // Drain any late filesystem events before the maintenance portion of this test.
+      await call(client, "project_search", { projectId, query: "fresh managed search" });
+      await call(client, "project_watch", { action: "stop", projectId });
       const usage = object(await call(client, "project_storage", { projectId }));
       expect(usage.databaseBytes).toBeGreaterThan(0);
       expect(object(usage.policy).enabled).toBe(true);
@@ -156,7 +160,7 @@ describe("Project Context MCP", () => {
       const conflict = await client.callTool({ name: "task_checkpoint", arguments: { ...checkpointRetry, summary: "Different request payload" } });
       expect(conflict.isError).toBe(true);
       expect(JSON.stringify(conflict.content)).toContain("TASK_REQUEST_CONFLICT");
-      await call(client, "project_watch_start", { projectId, initialIndex: false, debounceMs: 100 });
+      await call(client, "project_watch", { action: "start", projectId, initialIndex: false, debounceMs: 100 });
       await writeFile(join(projectRoot, "src", "completion.ts"), "export const finalRefresh = 'task completion refresh';\n", "utf8");
       await call(client,'task_checkpoint',{projectId,taskId,next:[]});
       for(const name of ['task_complete','task_cancel']) {
@@ -178,7 +182,7 @@ describe("Project Context MCP", () => {
       }
       const cancelled = await call(client, "task_start", { projectId, goal: "Cancel obsolete MCP work" });
       await call(client, "task_cancel", { projectId, taskId: object(cancelled).id });
-      await call(client, "project_watch_stop", { projectId });
+      await call(client, "project_watch", { action: "stop", projectId });
       const healthReport = object(await call(client, "project_health", { projectId }));
       expect(object(healthReport.contentProtection)).toMatchObject({ skippedTotal: expect.any(Number), redactedTotal: expect.any(Number), skippedByReason: expect.any(Object) });
       expect(object(healthReport.lastIndexRun)).toMatchObject({ status: "completed", errorCount: 0 });
@@ -206,7 +210,7 @@ describe("Project Context MCP", () => {
       await call(client, "project_archive", { projectId });
       await call(client, "project_list", { includeArchived: true });
       await call(client, "project_delete", { projectId, confirmProjectId: projectId, purge: false });
-      await call(client, "project_unarchive", { projectId });
+      await call(client, "project_archive", { projectId, archived: false });
 
       const templates = await client.listResourceTemplates();
       expect(templates.resourceTemplates).toHaveLength(4);
@@ -253,12 +257,49 @@ describe("Project Context MCP", () => {
     const client = new Client({ name: "stdio-test", version: "1.0.0" });
     try {
       await client.connect(transport);
-      expect((await client.listTools()).tools).toHaveLength(53);
+      expect((await client.listTools()).tools).toHaveLength(51);
       const status = await client.callTool({ name: "storage_status", arguments: {} });
       expect(status.structuredContent).toMatchObject({ result: { configured: true } });
     } finally {
       await client.close();
     }
+  });
+
+  it("routes the compact instruction calls and validates action-specific arguments", async () => {
+    const server = createMcpServer();
+    const client = new Client({ name: "compact", version: "1" });
+    const [frontend, backend] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(backend), client.connect(frontend)]);
+    const app = await ProjectContextApp.create();
+    try {
+      const project = await app.openProject(projectRoot);
+      const { taskId, instruction } = app.dispatchTask(project.id, { text: "Verify compact calls", requestId: "mcp-test" });
+      const context = { projectId: project.id, workerId: "test-worker" };
+      const hint = object(await call(client, "task_checkpoint", { projectId: project.id, taskId }));
+      expect(hint.instructionInbox).toMatchObject({ claimTool: "task_instruction", action: "claim" });
+      for (const args of [
+        { ...context, action: "resolve" }, { ...context, action: "claim", result: "unexpected" },
+      ]) expect((await client.callTool({ name: "task_instruction", arguments: args })).isError).toBe(true);
+      expect(await call(client, "task_instruction", { ...context, action: "claim" })).toMatchObject({ id: instruction.id, status: "claimed" });
+      expect(await call(client, "task_instruction", { ...context, action: "resolve", taskId, instructionId: instruction.id, result: "verified" }))
+        .toMatchObject({ id: instruction.id, status: "done", result: "verified" });
+      for (const args of [{ action: "stop" }, { action: "list", projectId: project.id }, { action: "stop", projectId: project.id, initialIndex: false }]) {
+        expect((await client.callTool({ name: "project_watch", arguments: args })).isError).toBe(true);
+      }
+    } finally { app.close(); await client.close(); await server.close(); }
+  });
+
+  it("enables legacy tool names for stdio clients that explicitly request them", async () => {
+    const transport = new StdioClientTransport({ command: process.execPath,
+      args: ["node_modules/tsx/dist/cli.mjs", "src/mcp/server.ts", "--legacy-tools"], cwd: process.cwd(), stderr: "pipe" });
+    const client = new Client({ name: "legacy-stdio", version: "1" });
+    try {
+      await client.connect(transport);
+      const names = (await client.listTools()).tools.map(tool => tool.name);
+      expect(names).toHaveLength(59);
+      expect(names).toEqual(expect.arrayContaining(["task_instruction_claim", "task_instruction_resolve", "project_watch_start",
+        "project_watch_stop", "project_watch_list", "project_unarchive", "sync_push", "sync_pull", "task_instruction", "sync_transfer"]));
+    } finally { await client.close(); }
   });
 
   it("returns consolidated sourced knowledge through MCP while retaining original memories", async () => {

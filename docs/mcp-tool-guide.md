@@ -1,0 +1,131 @@
+# 按工作场景选择 MCP 工具
+
+进入仓库先调用 `storage_status` 和 `project_open`，后续本地调用复用返回的 `projectId`。日常开发先用 `project_context` 获取任务背景，需要定位文件时用 `project_find_files`，需要核对原文时用 `project_search`。已有充分证据就可以开始工作，无需遍历整套工具。
+
+例如要「给订单页增加支付时间筛选」，把整句话作为 `project_context.task`，查看项目约束和代码线索。要比较多个候选文件时，将同一句话传给 `project_find_files.query`。再用实际找到的字段名检索定义与引用。推荐分数表示相对排序，修改前应核对源文件和行号。
+
+## 开发精简模式
+
+执行 `node dist/mcp/server.js --development-tools` 可将本地工具清单缩减到 23 项。与 `--legacy-tools` 互斥。启动参数只影响当前服务的工具注册，资源与提示词保留，权限仍由现有访问控制决定。
+
+- 项目和检索保留 storage_status、project_open、project_list、project_health、project_doctor、project_index、project_context、project_find_files、project_search、project_definition。
+- 记忆保留 memory_remember、memory_list、memory_candidates、memory_candidate_accept、memory_candidate_reject。
+- 任务保留 task_start、task_checkpoint、task_query、task_history、task_instruction、task_reopen、task_complete、task_cancel。
+
+需要备份、同步、维护、实体审核或用户记忆管理时，去掉该参数并重新连接。默认模式保留全部本地工具。
+
+文件检索的 `mappings` 列出项目词语、标识符、来源和行号。支持静态 Vue 表单、部分字段注释和已审核的无作用域别名。最多检查 32 个候选片段并返回 8 条提示。目录推断的模块和同名字段只用于排序，不能证明调用关系。
+
+## 追踪前后端接口
+
+将「修改入账日期」或「POST /ledger/list 影响分析」传给 `project_find_files` 的 `query`。查看 `files[].reasons` 中的请求方法、路径、文件和行号。也可以把相同需求传给 `project_context`，按上下文预算获取相关代码片段。
+
+检索会从 Vue 表单或靠前的前端文件出发，检查当前文件和一层导入函数中的静态请求。它按 HTTP 方法和路径匹配 Spring 映射，再沿已解析的调用查找参数类型、服务、Mapper 和 MyBatis XML。影响分析还会查找直接导入或调用这些文件的代码。一次最多展开 4 条路由，每条路由最多追踪 4 层、12 个方法，总计最多补充 20 个文件。
+
+页面使用了某个接口，只能说明两者有关联。要确认具体字段是否传入请求，请核对参数构造和序列化代码。动态 URL、网关改写、重复路由、多个实现和跨片段 XML 可能使追踪提前结束。候选实现仍需核实运行时绑定。
+
+## 代码语义检索
+
+项目配置本地向量插件并启用 `--include-code` 后，运行 `embeddings rebuild` 更新缓存。MCP 的文件检索和任务上下文会自动加入语义候选，命中原因中显示余弦相似度。普通 `project_search` 仍可用于核对字面命中。配置、增量更新和限制见[检索扩展](search-extensions.md)。
+
+## 本地默认工具
+
+### 进入项目与阅读代码
+
+| 工具 | 何时调用 |
+| --- | --- |
+| `storage_status` | 确认本地持久化存储已配置。 |
+| `project_open` | 传仓库绝对路径，登记或打开项目、增量索引并启动当前进程的变更监视。 |
+| `project_context` | 按任务组装记忆、进度、代码和关系，用 `budgetTokens` 限制上下文。 |
+| `project_find_files` | 按需求、路径或符号查找去重文件、命中原因及每个文件最多三段行号。 |
+| `project_search` | 阅读代码片段、符号和生效记忆，同一文件可命中多次。 |
+| `project_search_enhanced` | 对项目记忆和可选代码片段做混合检索。依赖显式配置的向量插件，检查返回模式与回退警告。 |
+| `project_definition` | 已知文件与光标位置时，通过已配置的可信 LSP 查定义。行、列从零开始，列按 UTF-16 计数。 |
+| `project_watch` | 通过 action 查看、启动或停止本进程的监视器。重启后重新打开项目。 |
+| `project_index` | 手动要求全项目增量扫描，或在索引规则变更后更新。 |
+
+### 跟踪执行与验收
+
+| 工具 | 何时调用 |
+| --- | --- |
+| `task_list` | 按项目与状态快速查看任务，避免重复立项。 |
+| `task_query` | 需要跨项目检索、按阶段筛选、排序或分页时使用。 |
+| `task_start` | 建立有目标和验收条件的任务。未排期工作设为 backlog。 |
+| `task_checkpoint` | 写入进展、风险和验证证据。省略字段保留原值，数组整体替换，空数组清空。 |
+| `task_history` | 读取历史快照，最新 sequence 可用作 expectedRevision，防止覆盖并发更新。 |
+| `task_instruction` | 队列工作者用固定 workerId 领取指令并回报结果。 |
+| `task_complete` | 写入最终结论，清空下一步和阻塞，验收与验证通过后完成。 |
+| `task_cancel` | 明确取消任务并保留历史。 |
+| `task_reopen` | 提供重开原因、最新修订号和请求 ID，恢复已关闭任务的验收。 |
+
+### 记忆和证据
+
+| 工具 | 何时调用 |
+| --- | --- |
+| `memory_list` | 按状态查看项目记忆。 |
+| `memory_remember` | 保存有可追溯来源的长期事实、约束或决策。 |
+| `memory_update_status` | 标记过期、冲突或其他生命周期状态。 |
+| `memory_candidates` | 查看等待人工判断的候选。 |
+| `memory_candidate_accept` | 核实来源后将候选采纳为项目记忆。 |
+| `memory_candidate_reject` | 拒绝不适用的候选，保留审计记录。 |
+| `memory_graph` | 浏览知识、证据或实体视图。主题相似仅是线索。 |
+| `memory_graph_node` | 查单个节点的原始证据与上下文。 |
+| `memory_knowledge` | 提议或审核实体、别名与关系。审核前核对原文中的条件和否定。 |
+| `user_memory_list` | 查看个人规则及适用范围。 |
+| `user_memory_remember` | 保存经确认的个人偏好，明确适用层级。 |
+| `user_memory_update_status` | 更新个人规则的生命周期状态。 |
+
+### 管理与维护
+
+| 工具 | 何时调用 |
+| --- | --- |
+| `project_list` | 查已登记项目及 ID，可选包含归档。 |
+| `project_update` | 更新项目显示名称。 |
+| `project_relocate` | 代码目录已搬迁时更新登记路径，磁盘文件保持原位。 |
+| `project_archive` | 归档保留数据，传 archived=false 可恢复。 |
+| `project_delete` | 先预览。永久清除已归档项目数据前核实项目 ID 和备份，明确设置 purge=true 才执行。 |
+| `project_health` | 快速查看文件、符号覆盖、任务和最近索引状态。 |
+| `project_doctor` | 数据缺失或不一致时检查完整性。repair=true 会修改派生数据。 |
+| `project_storage` | 检查数据库、WAL、空闲空间和维护记录。 |
+| `project_cleanup` | 默认预览旧索引日志清理，执行需关闭 dryRun 并确认项目 ID。 |
+| `project_maintenance_configure` | 调整项目级自动清理策略。 |
+
+### 备份与同步
+
+| 工具 | 何时调用 |
+| --- | --- |
+| `project_backup`、`project_restore` | 创建本地 SQLite 一致性备份或恢复。覆盖已归档项目须明确确认。 |
+| `project_backup_encrypted`、`project_restore_encrypted` | 本地加密备份与恢复。传递口令环境变量名，避免把口令写入调用记录。 |
+| `project_backup_remote`、`project_restore_remote` | 经授权上传加密知识快照或下载到新目录。上传前检查摘录和个人规则范围。 |
+| `project_export` | 输出 JSONL 和清单，便于审阅与数据交换。 |
+| `sync_status` | 查看本地同步状态与待处理事件。 |
+| `sync_transfer` | 显式指定 push 上传或 pull 拉取并重放事件。 |
+| `sync_conflicts` | 对照本地未解决冲突的各版本。 |
+| `sync_resolve` | 核实各版本后选择事件，形成新的解决记录。 |
+
+## 兼容工具
+
+启动本地服务时加 `--legacy-tools` 会额外注册下列旧名。迁移后移除该参数，重连客户端以刷新工具清单。
+
+| 旧名 | 默认调用 |
+| --- | --- |
+| `project_unarchive` | `project_archive` 传 archived=false |
+| `project_watch_start`、`project_watch_stop`、`project_watch_list` | `project_watch` 传 action，依次为 start、stop、list |
+| `task_instruction_claim`、`task_instruction_resolve` | `task_instruction` 传 action，依次为 claim、resolve |
+| `sync_push`、`sync_pull` | `sync_transfer` 传 direction，依次为 push、pull |
+
+## 团队 HTTP 工具
+
+先选择共享项目，再使用返回的 shareId。多工作区账号可能看到多个角色的工具合集，每次调用仍按目标共享项目校验权限。写入共享计划或规则前先确认共享范围，修改时读取最新版本。详见[团队服务](team-service.md)。
+
+| 工具 | 适用角色与用途 |
+| --- | --- |
+| `team_projects`、`team_context`、`team_search` | 全员选择共享项目、读取团队背景或搜索共享知识。 |
+| `team_presence_list`、`team_code_graph` | 全员查看协作提示和已开放的只读代码图。 |
+| `team_task_list`、`team_task_get`、`team_task_history` | 全员查看共享计划、版本和历史。 |
+| `team_rule_list`、`team_rule_history` | 全员查看团队规则和历史。 |
+| `team_task_start`、`team_task_checkpoint`、`team_task_finish` | editor、reviewer、owner 创建、更新和关闭共享计划。 |
+| `team_candidate_list`、`team_propose`、`team_candidate_accept` | editor、reviewer、owner 查看与提议候选，采纳权限取决于共享审核策略。 |
+| `team_presence` | editor、reviewer、owner 维护临时协作提示，该提示无法保证互斥。 |
+| `team_rule_put`、`team_rule_disable` | reviewer、owner 编写和停用共享规则。 |
+| `team_conflict_list`、`team_conflict_resolve`、`team_audit_export` | reviewer、owner 处理冲突和导出审计记录。 |

@@ -164,27 +164,32 @@ export function graphNeighbors(
 
 export function graphSearch(db: SqliteDatabase, query: string, limit = 20): Record<string, unknown> {
   const normalized = query.trim();
-  if (!normalized) return { results: [] };
+  if (!normalized || limit <= 0) return { results: [] };
   const pattern = `%${escapeLike(normalized)}%`;
   const symbols = db.prepare(`
     SELECT id, source_path AS sourcePath, name, qualified_name AS qualifiedName, kind,
            signature, start_line AS startLine, end_line AS endLine
     FROM symbols
     WHERE name LIKE ? ESCAPE '\\' OR qualified_name LIKE ? ESCAPE '\\'
-    ORDER BY CASE WHEN name = ? THEN 0 WHEN name LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, name
+    ORDER BY CASE WHEN name = ? THEN 0 WHEN name LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, name, source_path, start_line, id
     LIMIT ?
   `).all(pattern, pattern, normalized, `${escapeLike(normalized)}%`, limit) as SymbolRow[];
-  const remaining = Math.max(0, limit - symbols.length);
-  const sources = remaining ? db.prepare(`
+  const pathQuery = normalized.replaceAll("\\", "/");
+  const escapedPath = escapeLike(pathQuery);
+  const sources = db.prepare(`
     SELECT path, kind, size_bytes AS sizeBytes, indexed_at AS indexedAt
-    FROM sources WHERE path LIKE ? ESCAPE '\\' ORDER BY path LIMIT ?
-  `).all(pattern, remaining) as SourceRow[] : [];
-  return {
-    results: [
-      ...symbols.map((symbol) => ({ id: symbol.id, label: symbol.name, nodeType: "symbol", kind: symbol.kind, path: symbol.sourcePath })),
-      ...sources.map((source) => ({ id: fileNodeId(source.path), label: basename(source.path), nodeType: "file", kind: source.kind, path: source.path })),
-    ],
-  };
+    FROM sources WHERE path LIKE ? ESCAPE '\\'
+    ORDER BY CASE WHEN path = ? THEN 0 WHEN path = ? COLLATE NOCASE THEN 1
+      WHEN path LIKE ? ESCAPE '\\' THEN 2 ELSE 3 END, path LIMIT ?
+  `).all(`%${escapedPath}%`, pathQuery, pathQuery, `%/${escapedPath}`, limit) as SourceRow[];
+  const files = sources.map((source) => ({ id: fileNodeId(source.path), label: basename(source.path), nodeType: "file", kind: source.kind, path: source.path }));
+  const definitions = symbols.map((symbol) => ({ id: symbol.id, label: symbol.name, nodeType: "symbol", kind: symbol.kind, path: symbol.sourcePath }));
+  // Give an exact file match priority, otherwise preserve symbol-first lookup.
+  const first = files[0];
+  const fileFirst = first && [first.path, first.label].some((value) => value.toLowerCase() === pathQuery.toLowerCase());
+  const [primary, secondary] = fileFirst ? [files, definitions] : [definitions, files];
+  const keep = secondary.length && limit > 1 ? limit - 1 : limit;
+  return { results: [...primary.slice(0, keep), ...secondary].slice(0, limit) };
 }
 
 export function graphNodeDetails(db: SqliteDatabase, nodeId: string): Record<string, unknown> {

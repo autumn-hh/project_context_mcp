@@ -62,7 +62,7 @@ Codex / Claude Code / Cursor 等 MCP 客户端
 
 ## MCP 工具链
 
-项目当前提供 53 个本地 stdio MCP 工具；以下清单覆盖项目管理、记忆、同步和任务工作流。记忆图谱与实体审核见 [使用说明](memory-graph.md)；团队 HTTP 工具按角色提供，见 [团队服务](team-service.md)。
+项目当前提供 51 个本地 stdio MCP 工具。以下清单覆盖项目管理、记忆、同步和任务工作流。记忆图谱与实体审核见 [使用说明](memory-graph.md)，团队 HTTP 工具按角色提供，见 [团队服务](team-service.md)。
 
 ### 存储与项目管理
 
@@ -72,16 +72,17 @@ Codex / Claude Code / Cursor 等 MCP 客户端
 | `project_open` | 注册或重新打开项目，并返回项目 ID |
 | `project_list` | 列出项目，可选择包含已归档项目 |
 | `project_update` | 修改项目显示名称 |
-| `project_archive` / `project_unarchive` | 归档或恢复项目登记状态，不删除数据 |
+| `project_archive` | 归档项目；传 `archived: false` 恢复项目登记 |
 | `project_relocate` | 项目目录移动后更新受授权的新路径 |
 | `project_delete` | 预览或在多重保护下永久清除已归档项目 |
 | `project_restore` | 验证并恢复普通 SQLite 备份 |
 | `project_restore_encrypted` | 从认证加密备份恢复项目 |
 | `project_index` | 增量索引项目文件、符号和代码关系 |
+| `project_find_files` | 按需求、路径或符号定位去重文件，附推荐依据和行号范围 |
 | `project_search` | 搜索项目内容、代码符号和长期记忆 |
 | `project_context` | 根据当前任务组装最相关的项目上下文 |
 | `project_health` | 查看项目、索引、记忆、任务和最近运行状态 |
-| `project_watch_start` / `project_watch_stop` / `project_watch_list` | 管理进程存活期内的去抖自动索引 |
+| `project_watch` | 传 `action` 为 `start`、`stop` 或 `list`，管理当前进程的索引监听 |
 | `project_doctor` | 检查并修复数据库与派生搜索索引 |
 | `project_backup` | 在线备份项目 SQLite 数据库 |
 | `project_backup_encrypted` | 创建 scrypt + AES-256-GCM 加密备份 |
@@ -98,7 +99,7 @@ Codex / Claude Code / Cursor 等 MCP 客户端
 | 工具 | 作用 |
 | --- | --- |
 | `sync_status` | 查看同步身份、待上传事件与未解决冲突 |
-| `sync_push` / `sync_pull` | 向显式配置的同步空间推送或拉取加密事件 |
+| `sync_transfer` | 传 `direction` 为 `push` 或 `pull`，向配置的同步空间推送或拉取加密事件 |
 | `sync_conflicts` | 列出未解决冲突及竞争版本 |
 | `sync_resolve` | 明确选择冲突版本并保留解决历史 |
 
@@ -157,6 +158,7 @@ user 全局约束
 | --- | --- |
 | `task_start` | 创建一个可跨会话持续的项目任务 |
 | `task_checkpoint` | 保存任务进度、验证结果、风险和下一步 |
+| `task_instruction` | 传 `action: "claim"` 领取 Web 项目队列任务或任务补充；传 `action: "resolve"` 以同一代理身份回写结果 |
 | `task_list` | 查询进行中或已完成的任务 |
 | `task_query` | 按目标/当前摘要、状态和时间排序分页查询单项目或跨项目任务，支持已取消与归档筛选；返回部分读取警告 |
 | `task_history` | 分页查看任务事件与完整检查点快照，明确区分旧数据迁移快照 |
@@ -625,7 +627,7 @@ UI 的安全边界包括：
 
 ### 项目生命周期与恢复闭环
 
-项目目录改名或移动不会自动删除记忆。应使用 `project_update` 修改显示名称，使用 `project_relocate` 把登记路径指向新的、已存在且在 allowlist 内的目录。长期不维护的项目使用 `project_archive` 隐藏，数据仍完整保留；需要继续时调用 `project_unarchive`。
+项目目录改名或移动不会自动删除记忆。应使用 `project_update` 修改显示名称，使用 `project_relocate` 把登记路径指向新的、已存在且在 allowlist 内的目录。长期不维护的项目使用 `project_archive` 隐藏，数据仍完整保留；需要继续时调用 `project_archive` 并传 `archived: false`。
 
 `project_delete` 默认只返回删除预览。真正设置 `purge=true` 前必须满足：
 

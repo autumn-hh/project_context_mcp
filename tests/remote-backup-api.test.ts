@@ -61,8 +61,9 @@ describe("encrypted remote backup entry points", () => {
       const failed = await client.callTool({ name: "project_backup_remote", arguments: { projectId, remoteName: "missing" } });
       expect(failed.isError).toBe(true); expect(JSON.stringify(failed.content)).toContain("REMOTE_TARGET_UNAVAILABLE");
       await app.configureSync(projectId, { syncId: "mcp-test", remoteName: "test" });
-      for (const name of ["sync_status", "sync_push", "sync_pull", "sync_conflicts"]) {
-        const result = await client.callTool({ name, arguments: { projectId } });
+      for (const [name, options] of [["sync_status", {}], ["sync_transfer", { direction: "push" }],
+        ["sync_transfer", { direction: "pull" }], ["sync_conflicts", {}]] as const) {
+        const result = await client.callTool({ name, arguments: { projectId, ...options } });
         expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
         expect(result.structuredContent).toHaveProperty("result");
       }

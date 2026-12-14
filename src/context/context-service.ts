@@ -2,6 +2,8 @@ import type { SqliteDatabase } from "../storage/database.js";
 import type { ProjectRecord } from "../projects/project-service.js";
 import { getMemory, type MemoryRecord } from "../memory/memory-service.js";
 import { listTasks, type TaskRecord } from "../tasks/task-service.js";
+import { rankFiles } from "../search/file-search.js";
+import { readSearchRankingSync } from "../search/search-ranking.js";
 import { searchProject, type SearchHit } from "../search/search-service.js";
 import type { UserMemoryRecord } from "../memory/user-memory-service.js";
 import { taskOverlap, taskTokens as tokens } from "../shared/task-relevance.js";
@@ -30,6 +32,7 @@ export interface ContextMemory extends MemoryRecord {
 }
 
 export interface ContextSearchHit extends SearchHit {
+  reasons?: string[];
   memoryType?: MemoryRecord["type"];
   scope?: string[];
   sourceKind?: string;
@@ -76,12 +79,14 @@ export function buildProjectContext(
   task: string,
   budgetTokens = DEFAULT_CONTEXT_BUDGET_TOKENS,
   userMemories: UserMemoryRecord[] = [],
+  semantic: SearchHit[] = [],
 ): ProjectContext {
   // Search code and knowledge independently so code hits cannot consume the
   // memory quota. Repository paths require indexed source evidence; explicit
   // external application identities are handled separately below.
   const recallSummaries = /task_[a-z0-9]+|(?:回顾|复盘|恢复|继续).{0,30}(?:任务|工作)|(?:review|recap|resume|continue)\s+(?:the\s+)?(?:task|work)/iu.test(task);
-  const searched = searchProject(db, task, SEARCH_HIT_CANDIDATE_LIMIT, undefined, {
+  const ranking = readSearchRankingSync(project.rootPath);
+  const searched = searchProject(db, task, SEARCH_HIT_CANDIDATE_LIMIT, ranking, {
     excludeTaskSummaries: !recallSummaries,
   });
   const codeHits = searched.filter((hit) => hit.kind !== "memory");
@@ -193,6 +198,8 @@ export function buildProjectContext(
   if(applications.truncated) warnings.push('Application identity inventory reached its limit; specify the application scope or reviewed alias for ambiguous queries.');
 
   if (entityMatches.truncated) warnings.push("Entity recall reached its bounded inventory or result limit; some confirmed knowledge was omitted. Use the entity graph to inspect it.");
+  // Expanded matches inform code navigation only, after all memory scope checks.
+  const files = rankFiles(db, task, codeHits, SEARCH_HIT_CANDIDATE_LIMIT, ranking, semantic).ranked;
   const context: ProjectContext = {
     project: { id: project.id, name: project.name, rootPath: project.rootPath, remoteUrl: project.remoteUrl },
     task,
@@ -208,7 +215,7 @@ export function buildProjectContext(
     userMemories: rankUserMemories(userMemories, task).slice(0, 50),
     activeTasks: rankTasks(listTasks(db, "in_progress", TASK_CANDIDATE_LIMIT), taskTokens).slice(0, TASK_CONTEXT_LIMIT),
     relevant: [],
-    codeRelations: relatedCode(db, codeHits),
+    codeRelations: relatedCode(db, files.flatMap(file => file.hits)),
     warnings,
     budget: { requestedTokens: budgetTokens, usedTokens: 0, truncated: false },
   };
@@ -224,7 +231,8 @@ export function buildProjectContext(
       ...(memory.entityRecall ? { entityRecall: memory.entityRecall } : {}),
       ...(memory.recall ? { recall: memory.recall } : {}),
     })),
-    ...codeHits,
+    ...files.flatMap(({ hits, score, reasons }) =>
+      hits[0] ? [{ ...hits[0], score, reasons }] : []),
   ].sort((a, b) => b.score - a.score).slice(0, SEARCH_HIT_CANDIDATE_LIMIT);
   return fitBudget(context);
 }

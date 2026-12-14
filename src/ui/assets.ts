@@ -1,6 +1,7 @@
 import { TEAM_EDITOR_HTML, TEAM_WORKSPACE_CSS, TEAM_WORKSPACE_JS } from "./team-workspace-assets.js";
 import { REMOTE_BACKUP_HTML, TEAM_WORKSPACE_HTML, REMOTE_BACKUP_CSS, REMOTE_BACKUP_JS } from "./remote-backup-assets.js";
 import { MEMORY_GRAPH_HTML, MEMORY_GRAPH_CSS, MEMORY_GRAPH_JS } from "./memory-graph-assets.js";
+import { TASK_DISPATCH_DIALOG, TASK_DISPATCH_CSS, TASK_DISPATCH_JS } from "./task-dispatch-assets.js";
 import { summarizeVerification } from '../tasks/task-verification.js';
 
 export const UI_HTML = String.raw`<!doctype html>
@@ -183,7 +184,7 @@ export const UI_HTML = String.raw`<!doctype html>
 
     <section id="task-view" class="task-view">
       <header class="task-toolbar">
-        <div><h1>任务流水线</h1></div>
+        <h1>任务流水线</h1>
         <div class="task-toolbar-actions">
           <div class="task-project-picker">
             <label for="task-project-search">切换项目</label>
@@ -193,6 +194,7 @@ export const UI_HTML = String.raw`<!doctype html>
           </div>
           <div class="task-live-state" aria-label="自动刷新已开启"><span></span>实时更新</div>
           <button id="refresh-tasks" class="secondary-button" type="button">刷新</button>
+          <button id="task-dispatch-new" class="primary-button" type="button" disabled>下发任务</button>
         </div>
       </header>
       <div id="task-warnings" class="task-warnings" role="status" hidden></div>
@@ -319,6 +321,7 @@ export const UI_HTML = String.raw`<!doctype html>
     <div class="project-dialog-fields"><label>记忆类型<select id="candidate-type"></select></label><label>标题<input id="candidate-memory-title" maxlength="160" required></label><label>结论<textarea id="candidate-content" rows="8" maxlength="8000" required></textarea></label></div>
     <p id="candidate-error" role="alert"></p><div class="dialog-actions"><button id="candidate-cancel" class="secondary-button" type="button">取消</button><button id="candidate-save" class="primary-button" type="submit">接受并保存</button></div>
   </form></dialog>
+  ${TASK_DISPATCH_DIALOG}
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 </body>
 </html>`;
@@ -479,10 +482,10 @@ h1, h2, p { margin: 0; }
 }
 
 .task-view { height: 100%; display: flex; flex-direction: column; overflow: hidden; background: var(--surface); }
-.task-toolbar { position: relative; z-index: 10; flex: 0 0 auto; min-height: 76px; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 11px 24px; border-bottom: 1px solid var(--line); background: #f9fbfa; box-shadow: 0 2px 10px rgba(19,36,29,.04); }
+.task-toolbar { position: relative; z-index: 10; flex: 0 0 auto; min-height: 76px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; padding: 11px 24px; border-bottom: 1px solid var(--line); background: #f9fbfa; box-shadow: 0 2px 10px rgba(19,36,29,.04); }
 .task-toolbar .panel-label { margin-bottom: 4px; color: #47715e; font-size: 9px; }
 .task-toolbar h1 { font-size: 20px; line-height: 1.25; }
-.task-toolbar-actions { display: flex; align-items: end; gap: 10px; }
+.task-toolbar-actions { display: flex; align-items: end; gap: 10px; margin-inline-start: auto; }
 .task-project-picker { position: relative; width: min(420px, 42vw); display: grid; gap: 5px; }
 .task-project-picker > label { color: #3e4944; font-size: 10px; font-weight: 800; }
 .task-project-picker input { height: 38px; padding: 8px 11px; background: #fff; font-weight: 650; }
@@ -956,6 +959,7 @@ dialog p { color: var(--muted); line-height: 1.5; }
 ${REMOTE_BACKUP_CSS}
 ${TEAM_WORKSPACE_CSS}
 ${MEMORY_GRAPH_CSS}
+${TASK_DISPATCH_CSS}
 `;
 
 export const UI_JS = String.raw`(function () {
@@ -1029,6 +1033,7 @@ export const UI_JS = String.raw`(function () {
   }
 
   function bindEvents() {
+    bindTaskDispatch();
     bindRemoteBackupEvents();
     bindMemoryGraphEvents();
     els["candidate-cancel"].addEventListener("click", function () { els["candidate-dialog"].close(); });
@@ -1201,6 +1206,7 @@ export const UI_JS = String.raw`(function () {
     });
     syncTaskProjectSearch();
     els["edit-project"].disabled = !els["portrait-project"].value;
+    document.getElementById("task-dispatch-new").disabled = !state.projects.some(function (project) { return !project.archivedAt; });
   }
 
   function openProjectEditor() {
@@ -2070,6 +2076,7 @@ export const UI_JS = String.raw`(function () {
     try {
       var page = await fetchJson("/api/tasks?" + query);
       if (sequence !== state.taskSequence || query !== taskQuery()) return;
+      if (silent && isReadingTaskDetails()) return;
       if (!page.items.length && state.taskOffset > 0 && state.taskOffset >= page.total) {
         state.taskOffset = page.total ? Math.floor((page.total - 1) / page.limit) * page.limit : 0;
         await loadTaskView(true, false); return;
@@ -2104,7 +2111,9 @@ export const UI_JS = String.raw`(function () {
   }
 
   function refreshTaskActivity() {
-    if (document.hidden || document.getElementById("task-view").hidden || state.taskSearchTimer || state.taskMutating || state.taskReadingMore || state.taskDetailMode === "history") return;
+    if (document.hidden || document.getElementById("task-view").hidden || document.getElementById("task-dispatch-dialog").open ||
+        document.getElementById("task-session-viewer").open || state.taskSearchTimer || state.taskMutating || isReadingTaskDetails() || state.taskDetailMode === "history") return;
+    refreshTaskSessionWait();
     loadTaskView(true, true);
   }
 
@@ -2177,6 +2186,10 @@ export const UI_JS = String.raw`(function () {
     try {
       var task = await fetchJson("/api/projects/" + encodeURIComponent(summary.projectId) + "/tasks/" + encodeURIComponent(summary.id), { signal: controller.signal });
       if (sequence !== state.taskDetailSequence || state.selectedTaskId !== key) return;
+      if (els["task-detail"].dataset.loadedKey === key && isReadingTaskDetails()) {
+        state.taskSignature = ""; // Fetch the latest revision after the reader closes the details.
+        return;
+      }
       task = Object.assign({}, summary, task);
       state.taskDetailCache = { key: key, revision: revision, task: task };
       renderTaskDetail(task, changed);
@@ -2189,6 +2202,10 @@ export const UI_JS = String.raw`(function () {
     }
   }
 
+  function isReadingTaskDetails() {
+    return state.taskReadingMore || !!els["task-detail"].querySelector(".task-inbox details[open]");
+  }
+
   function syncTaskLiveState() {
     var live = document.querySelector(".task-live-state");
     if (state.taskLoading && els["task-workspace"].getAttribute("aria-busy") === "true") {
@@ -2197,14 +2214,14 @@ export const UI_JS = String.raw`(function () {
       live.classList.remove("paused");
       return;
     }
-    live.replaceChildren(element("span"), document.createTextNode(state.taskDetailMode === "history" ? "历史阅读中" : state.taskReadingMore ? "明细阅读中" : "实时更新"));
-    live.setAttribute("aria-label", state.taskDetailMode === "history" || state.taskReadingMore ? "阅读时暂停自动刷新，点击刷新可获取最新数据" : "自动刷新已开启");
-    live.classList.toggle("paused", state.taskDetailMode === "history" || state.taskReadingMore);
+    var reading = isReadingTaskDetails();
+    live.replaceChildren(element("span"), document.createTextNode(state.taskDetailMode === "history" ? "历史阅读中" : reading ? "明细阅读中" : "实时更新"));
+    live.setAttribute("aria-label", state.taskDetailMode === "history" || reading ? "阅读时暂停自动刷新，点击刷新可获取最新数据" : "自动刷新已开启");
+    live.classList.toggle("paused", state.taskDetailMode === "history" || reading);
   }
 
   function renderTaskDetail(task, changed) {
     els["task-detail"].dataset.loadedKey = taskKey(task);
-    syncTaskLiveState();
     var checkpoint = task.checkpoint;
     var focusBand = element("section", "task-focus");
     var heading = element("div", "task-focus-heading");
@@ -2279,7 +2296,11 @@ export const UI_JS = String.raw`(function () {
       var history = element("section", "task-history");
       els["task-detail"].replaceChildren(tabs, history);
       loadTaskHistory(task, history);
-    } else els["task-detail"].replaceChildren(tabs, focusBand, metrics, details, recordDetail, actions);
+    } else {
+      els["task-detail"].replaceChildren(tabs, focusBand, metrics, taskDispatchSection(task), details, recordDetail, actions);
+      refreshTaskSessionWait();
+    }
+    syncTaskLiveState();
     els["task-detail"].classList.toggle("task-updated", changed);
     if (changed) window.setTimeout(function () { els["task-detail"].classList.remove("task-updated"); }, 700);
   }
@@ -2349,7 +2370,7 @@ export const UI_JS = String.raw`(function () {
       var rail = element("span", "flow-rail"); rail.setAttribute("aria-hidden", "true");
       step.append(rail, indicator, copy); steps.append(step);
     });
-    panel.append(steps, element("p", "flow-caption", "依据检查点展示阶段 · 动效不代表后台自动执行"));
+    panel.append(steps, element("p", "flow-caption", "阶段随检查点更新，执行回执见下方「任务指令」。"));
     if (task.status === "cancelled") panel.append(element("p", "task-cancelled-note", "任务已取消，已有进展与验证记录仍保留。"));
     return panel;
   }
@@ -3364,6 +3385,7 @@ export const UI_JS = String.raw`(function () {
   ${REMOTE_BACKUP_JS}
   ${TEAM_WORKSPACE_JS}
   ${MEMORY_GRAPH_JS}
+  ${TASK_DISPATCH_JS}
 
   function switchView(view) {
     ["portrait", "task", "rules", "context", "team"].forEach(function (name) { document.getElementById(name + "-view").hidden = name !== view; });

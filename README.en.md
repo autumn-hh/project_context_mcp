@@ -325,7 +325,7 @@ body limit. The server sends a restrictive Content Security Policy and never lis
 
 Project Context MCP is not tied to one AI client. Codex, Claude Code, Cursor, and any other client that supports stdio MCP can connect to the same local project data.
 
-“Default startup” has two layers: register the MCP server in the client you use, then add a client-level global instruction that tells it to call `project_open` and `project_context` during the first task in a repository. `project_open` performs the initial or incremental index and starts change tracking inside MCP, so clients do not need separate `project_index` or `project_watch_start` instructions. Merely opening a client without starting a task does not scan disks in the background.
+“Default startup” has two layers: register the MCP server in the client you use, then add a client-level global instruction that tells it to call `project_open` and `project_context` during the first task in a repository. `project_open` performs the initial or incremental index and starts change tracking inside MCP, so clients do not need separate `project_index` or `project_watch` instructions. Merely opening a client without starting a task does not scan disks in the background.
 
 ### Step 1: Install and build
 
@@ -449,17 +449,31 @@ The client starts the server from its MCP configuration and follows its global i
 
 For client-specific configuration, see the official Codex documentation for [MCP](https://developers.openai.com/codex/mcp/) and [Customization / AGENTS.md](https://developers.openai.com/codex/concepts/customization/), or the Claude Code [MCP](https://docs.anthropic.com/en/docs/claude-code/mcp) documentation.
 
-## MCP Tools (53, local stdio)
+## Migrating older MCP calls
+
+Update the calls in your client configuration and reconnect the stdio server to refresh its tool inventory. During migration, append `--legacy-tools` to the server arguments to enable the previous names.
+
+| Previous call | Default call |
+| --- | --- |
+| `task_instruction_claim`, `task_instruction_resolve` | `task_instruction` with `action: "claim"` or `"resolve"` |
+| `project_watch_start`, `project_watch_stop`, `project_watch_list` | `project_watch` with `action: "start"`, `"stop"`, or `"list"` |
+| `project_unarchive` | `project_archive` with `archived: false` |
+| `sync_push`, `sync_pull` | `sync_transfer` with `direction: "push"` or `"pull"` |
+
+## MCP Tools (51, local stdio)
+
+Use `--development-tools` for an optional 23-tool development profile. See the [tool guide in Chinese](docs/mcp-tool-guide.md) for workflows and profile differences.
 
 - `project_backup_remote`, `project_restore_remote`
-- `sync_status`, `sync_push`, `sync_pull`, `sync_conflicts`, `sync_resolve`
+- `sync_status`, `sync_transfer`, `sync_conflicts`, `sync_resolve`
 - `project_search_enhanced`, `project_definition` (explicit local configuration required)
 
 - `storage_status`
-- `project_open`, `project_list`, `project_update`, `project_archive`, `project_unarchive`, `project_relocate`
+- `project_open`, `project_list`, `project_update`, `project_archive`, `project_relocate`
 - `project_delete`, `project_restore`, `project_restore_encrypted`
+- `project_find_files` ranks unique files by task, path or symbol. Returns 15 files by default with reasons and up to three line ranges per file.
 - `project_index`, `project_search`, `project_context`, `project_health`
-- `project_watch_start`, `project_watch_stop`, `project_watch_list`
+- `project_watch`
 - `project_doctor`, `project_backup`, `project_backup_encrypted`, `project_export`
 - `project_storage`, `project_cleanup`, `project_maintenance_configure`
 - `memory_remember`, `memory_list`, `memory_update_status`
@@ -467,7 +481,7 @@ For client-specific configuration, see the official Codex documentation for [MCP
 - `memory_knowledge`: list, propose and explicitly review local entities, aliases and relationships with original quotations. The memory graph includes an entity review form; accepted aliases can contribute to task context. No additional service or model dependency is required. See [memory graph](docs/memory-graph.md).
 - `memory_candidates`, `memory_candidate_accept`, `memory_candidate_reject`
 - `user_memory_remember`, `user_memory_list`, `user_memory_update_status`
-- `task_start`, `task_checkpoint`, `task_list`, `task_query`, `task_history`, `task_complete`, `task_cancel`, `task_reopen`
+- `task_start`, `task_checkpoint`, `task_list`, `task_query`, `task_history`, `task_complete`, `task_cancel`, `task_reopen`, `task_instruction`
 
 `project_index` returns symbol/relation totals, stale memory IDs, newly generated candidates, and Git metadata. The indexer and watcher skip common cross-language compiler artifacts, including C/C++ `.d` dependency files, `.o/.obj` objects, `.a/.lib` static libraries, precompiled headers, Java/Python bytecode, and coverage or profiling output. Git evidence is preferred when available; projects without Git can still generate candidates from added or changed indexed knowledge documents. Each completed task generates at most one candidate, preferring its summary, then its first risk, then its first explicitly durable completed item, so routine execution records do not become multiple review items. It never returns or stores the full diff. Candidate memories remain review-only until `memory_candidate_accept` is called.
 
@@ -492,7 +506,7 @@ range and remains active. A changed or missing paragraph becomes `stale`; legacy
 retain conservative whole-file invalidation. Registry schema v2 adds project archival state and user memories.
 
 MCP `project_open` synchronizes the index and starts controlled change tracking automatically. Explicit
-`project_watch_start`, `project_watch_stop`, and `project_index` tools remain available for diagnostics and
+`project_watch` and `project_index` tools remain available for diagnostics and
 manual control. The watcher ignores internal databases, VCS metadata, dependencies, and common build output,
 applies the same `.git/info/exclude`, root `.gitignore`, and `.project-context-ignore` rules as the indexer (reloaded when edited),
 debounces other events, and runs the same incremental index. When several processes (for example Claude Code,

@@ -18,6 +18,7 @@ import { waitForOtherIndexer, withIndexLease } from "../indexing/index-lease.js"
 import { briefIndexRun } from "../indexing/run-log.js";
 import { isOutdatedProcessError, outdatedProcessError, processFreshness } from "../shared/process-freshness.js";
 import { PROJECT_SCHEMA_VERSION } from "../storage/schema.js";
+import { findFiles } from "../search/file-search.js";
 import { searchProject, type SearchHit } from "../search/search-service.js";
 import { readSearchRanking, readSearchRankingSync, writeSearchRanking, type SearchRankingSettings } from "../search/search-ranking.js";
 import {
@@ -66,6 +67,15 @@ import {
   type TaskRecord,
 } from "../tasks/task-service.js";
 import { queryWorkspaceTasks, queryWorkspaceTaskSummaries, type TaskQueryInput } from "../tasks/task-query.js";
+import {
+  claimTaskInstruction, dispatchTask, findDispatchedTask, listTaskInstructions, resolveTaskInstruction, setTaskSessionUrl, taskSessionUrl,
+  setTaskLocalExecution, taskLocalExecution, type ExecutionSession, type LocalExecution,
+} from "../tasks/task-dispatch.js";
+import {
+  localSessionProvisionBind, localSessionProvisionList, localSessionProvisionRelease,
+  localSessionProvisionReserve, localSessionProvisionRetryEmpty, sessionExecutorMayHaveJobs,
+  sessionRunnerAck, sessionRunnerDiscover, sessionRunnerFinish, sessionRunnerReserve,
+} from "../tasks/session-runner.js";
 import {
   buildProjectContext,
   DEFAULT_CONTEXT_BUDGET_TOKENS,
@@ -418,6 +428,11 @@ export class ProjectContextApp {
     return writeSearchRanking(this.projects.get(projectId).rootPath, settings);
   }
 
+  findFiles(projectId: string, query: string, limit = 15, semantic: SearchHit[] = []) {
+    const project = this.projects.get(projectId);
+    return this.withDb(projectId, db => findFiles(db, query, limit, readSearchRankingSync(project.rootPath), semantic));
+  }
+
   search(projectId: string, query: string, limit = 20): SearchHit[] {
     const project = this.projects.get(projectId);
     return this.withDb(projectId, (db) => searchProject(db, query, limit, readSearchRankingSync(project.rootPath)));
@@ -499,6 +514,85 @@ export class ProjectContextApp {
     return this.withDb(projectId, (db) => startTask(db, goal, options));
   }
 
+  dispatchTask(projectId: string, input: Parameters<typeof dispatchTask>[1]) {
+    if (this.projects.get(projectId).archivedAt) {
+      throw new ProjectContextError("PROJECT_ARCHIVED", "请先恢复项目，再下发任务或补充指令。");
+    }
+    return this.withDb(projectId, db => dispatchTask(db, input));
+  }
+
+  findDispatchedTask(projectId: string, input: Parameters<typeof findDispatchedTask>[1]) {
+    return this.withDb(projectId, db => findDispatchedTask(db, input));
+  }
+
+  claimTaskInstruction(projectId: string, input: Parameters<typeof claimTaskInstruction>[1], session?: ExecutionSession) {
+    return this.withDb(projectId, db => claimTaskInstruction(db, input, session));
+  }
+
+  listTaskInstructions(projectId: string, taskId: string) {
+    return this.withDb(projectId, db => listTaskInstructions(db, taskId));
+  }
+
+  pendingTaskInstructionCount(projectId: string, taskId?: string): number {
+    return this.withDb(projectId, db => Number(taskId === undefined
+      ? db.prepare("SELECT COUNT(*) FROM task_instructions WHERE status = 'pending'").pluck().get()
+      : db.prepare("SELECT COUNT(*) FROM task_instructions WHERE task_id = ? AND status = 'pending'").pluck().get(taskId)));
+  }
+
+  resolveTaskInstruction(projectId: string, input: Parameters<typeof resolveTaskInstruction>[1], session?: ExecutionSession) {
+    return this.withDb(projectId, db => resolveTaskInstruction(db, input, session));
+  }
+
+  setTaskSessionUrl(projectId: string, taskId: string, sessionUrl: string | null, expectedRevision: number) {
+    return this.withDb(projectId, db => setTaskSessionUrl(db, taskId, sessionUrl, expectedRevision));
+  }
+
+  setTaskLocalExecution(projectId: string, taskId: string, target: LocalExecution | null, expectedRevision: number) {
+    return this.withDb(projectId, db => setTaskLocalExecution(db, taskId, target, expectedRevision));
+  }
+
+  sessionExecutorMayHaveJobs(projectId: string): boolean {
+    const db = this.projects.projectDatabase(projectId, { readonly: true });
+    try { return sessionExecutorMayHaveJobs(db); }
+    finally { db.close(); }
+  }
+
+  localSessionProvisionList(projectId: string) {
+    return this.withDb(projectId, db => localSessionProvisionList(db));
+  }
+
+  localSessionProvisionReserve(projectId: string, taskId: string, leaseId: string) {
+    return this.withDb(projectId, db => localSessionProvisionReserve(db, taskId, leaseId));
+  }
+
+  localSessionProvisionBind(projectId: string, taskId: string, leaseId: string, sessionId: string) {
+    return this.withDb(projectId, db => localSessionProvisionBind(db, taskId, leaseId, sessionId));
+  }
+
+  localSessionProvisionRelease(projectId: string, taskId: string, leaseId: string) {
+    this.withDb(projectId, db => localSessionProvisionRelease(db, taskId, leaseId));
+  }
+
+  localSessionProvisionRetryEmpty(projectId: string, taskId: string, sessionId: string): boolean {
+    return this.withDb(projectId, db => localSessionProvisionRetryEmpty(db, taskId, sessionId));
+  }
+
+  sessionRunnerDiscover(projectId: string, codeTerminalProjectId: string) {
+    return this.withDb(projectId, db => sessionRunnerDiscover(db, codeTerminalProjectId));
+  }
+
+  sessionRunnerReserve(projectId: string, input: Parameters<typeof sessionRunnerReserve>[1]) {
+    return this.withDb(projectId, db => sessionRunnerReserve(db, input));
+  }
+
+  sessionRunnerAck(projectId: string, input: Parameters<typeof sessionRunnerAck>[1]) {
+    return this.withDb(projectId, db => sessionRunnerAck(db, input));
+  }
+
+  sessionRunnerFinish(projectId: string, input: Parameters<typeof sessionRunnerFinish>[1]) {
+    return this.withDb(projectId, db => sessionRunnerFinish(db, input));
+  }
+
   checkpoint(projectId: string, taskId: string, checkpoint: TaskCheckpointPatch, options: Parameters<typeof checkpointTask>[3] = {}): TaskRecord {
     return this.withDb(projectId, (db) => checkpointTask(db, taskId, checkpoint, options));
   }
@@ -528,7 +622,12 @@ export class ProjectContextApp {
   }
 
   taskDetail(projectId: string, taskId: string) {
-    return this.withDb(projectId, db => taskDetail(db,taskId));
+    return this.withDb(projectId, db => db.transaction(() => ({
+      ...taskDetail(db, taskId),
+      instructions: listTaskInstructions(db, taskId),
+      sessionUrl: taskSessionUrl(db, taskId),
+      localExecution: taskLocalExecution(db, taskId),
+    }))());
   }
 
   queryTasks(input: TaskQueryInput = {}) {
@@ -554,10 +653,10 @@ export class ProjectContextApp {
     });
   }
 
-  context(projectId: string, task: string, budgetTokens = DEFAULT_CONTEXT_BUDGET_TOKENS): ProjectContext {
+  context(projectId: string, task: string, budgetTokens = DEFAULT_CONTEXT_BUDGET_TOKENS, semantic: SearchHit[] = []): ProjectContext {
     const project = this.projects.get(projectId);
     const userMemories = this.userMemoryService.applicable(project, task);
-    return this.withDb(projectId, (db) => buildProjectContext(db, project, task, budgetTokens, userMemories));
+    return this.withDb(projectId, (db) => buildProjectContext(db, project, task, budgetTokens, userMemories, semantic));
   }
 
   /** health with bounded lists (protected files, changes, the last run), small enough for an MCP response. */
