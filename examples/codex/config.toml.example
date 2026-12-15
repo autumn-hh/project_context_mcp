@@ -1,0 +1,7 @@
+# Merge this section into the active Codex config.toml only once.
+# Replace the example path with the absolute path to your built MCP server.
+# On Windows use forward slashes. On macOS/Linux use e.g. /opt/project-context-mcp/dist/mcp/server.js.
+[mcp_servers.project-context]
+command = "node"
+args = ["D:/tools/project-context-mcp/dist/mcp/server.js"]
+enabled = true

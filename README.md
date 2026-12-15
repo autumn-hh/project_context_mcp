@@ -393,6 +393,8 @@ node dist/cli.js init --storage user --allow-project-root "$HOME/code"
 
 #### Codex
 
+可直接使用 [Codex 配置模板与安装指南](examples/codex/README.md)，其中包含 MCP 注册示例、跨会话检索与任务管理规则，以及可选的并行执行和 UI 验收规则。使用模板后可跳到第 5 步验证。
+
 推荐使用 Codex CLI，避免手写 TOML：
 
 ```powershell

@@ -12,6 +12,7 @@
     "README.md",
     "README.en.md",
     "PATCH_NOTES.md",
+    "examples/codex",
     "docs/remote-backup.md",
     "docs/cloud-s3-acceptance.md",
     "docs/remote-pack-format.md",
