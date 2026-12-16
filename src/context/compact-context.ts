@@ -1,3 +1,4 @@
+import { attachExcerpts, batchExcerpts } from './batch-excerpts.js';
 import { createHash } from 'node:crypto';
 import { sessionLimit, type WindowSample } from './session-window.js';
 import { historyBoost } from '../monitor/history.js';
@@ -37,7 +38,7 @@ function rankReleaseFiles(files: ReturnType<typeof collectProjectContext>['files
   files.sort((a,b) => scores.get(b.path)! - scores.get(a.path)!);
 }
 type Item = { projectId: string; [key: string]: unknown };
-type Group = Record<'files'|'warnings'|'evidence', Item[]> & { notes?: Set<Item>; rules?: Set<Item> };
+type Group = Record<'files'|'warnings'|'evidence', Item[]> & { notes?: Set<Item>; excerpts?: ReturnType<typeof batchExcerpts>; rules?: Set<Item> };
 
 function completedEvidence(db: SqliteDatabase, projectId: string, task: string, terms: string[], intent: string) {
   if (intent !== 'resume' && intent !== 'release') return [];
@@ -107,6 +108,8 @@ export async function compactContext(app: ProjectContextApp, ids: string[], task
       const notes = [...c.decisions,...c.lessons,...c.relevant.filter(h => h.kind === 'memory')]
         .map(m => ({projectId, kind:'type' in m ? m.type : m.memoryType, id:m.id, preview:preview(m.content)}));
       groups.push({
+        ...(requestedTokens === undefined && !c.warnings.length && (!usage || usage.usedTokens <= usage.windowTokens*.8)
+          ? {excerpts:batchExcerpts(db,files,intent)} : {}),
         rules: new Set(rules),
         notes: new Set(notes),
         files: files.map(f => ({projectId, path:f.path, line:f.hits[0]?.startLine ?? null})),
@@ -255,9 +258,14 @@ export function packCompact(groups: Group[], projects: string[], intent: string,
     if (attempt.files.length >= best.files.length && attempt.warnings.length >= best.warnings.length
         && attempt.metrics.returned > best.metrics.returned) best = attempt;
   }
-  best.metrics.elapsedMs = Math.round(performance.now()-start);
+
   recordBudget(explicitTokens ?? original, ceiling, rules.filter(e => !best.evidence.includes(e)).length, !!recovery);
   const size = () => estimateTokens(JSON.stringify(best));
+  best.metrics.elapsedMs = Math.round(performance.now()-start);
+  if (automatic && !recovery && !best.warningCount && !best.budget.truncated && !best.budget.shortened) {
+    attachExcerpts(best.files,intent,file => groups[projects.indexOf(file.projectId)]?.excerpts?.get(String(file.path)),
+      best.budget,ceiling,size);
+  }
   while (best.budget.usedTokens !== size()) best.budget.usedTokens = size();
   if (session && best.budget.usedTokens > ceiling) throw new ProjectContextError('CONTEXT_WINDOW_EXHAUSTED','Resume after compaction.');
   return best;

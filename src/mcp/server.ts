@@ -387,7 +387,7 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
   }));
 
   register("project_context", {
-    description: "Start with format=compact and omit budgetTokens for adaptive limits. Read ranked files at returned lines, check warnings, budget.omitted and shortened. Follow next only when needed. Relation also pairs [target,line] share source, caller and type. relatedProjectIds and explicit intent select compact. Default full preserves the original schema.",
+    description: "Start with format=compact and omit budgetTokens for adaptive limits. Use files[].excerpt as indexed code first, batch missing ranges at returned lines, check warnings, budget.omitted and shortened. Follow next only when needed. Relation also pairs [target,line] share source, caller and type. relatedProjectIds and explicit intent select compact. Default full preserves the original schema.",
     outputSchema,
     inputSchema: {
       projectId: z.string().min(1),
