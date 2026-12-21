@@ -1,5 +1,6 @@
 import { extname, posix } from "node:path";
 import type { SqliteDatabase } from "../storage/database.js";
+import type { CodeAnalysis } from "./tree-sitter-analyzer.js";
 import { analysisLanguage, type AnalysisLanguage } from "./languages.js";
 
 // Unqualified calls inside these languages' classes refer to members of the class.
@@ -26,16 +27,109 @@ interface RelationRow {
   evidence: string | null;
 }
 interface ImportBinding { path: string; name: string | null }
+type Lookup = Pick<Map<string, SymbolRow[]>, "get">;
 interface ResolveContext {
-  byQualifiedName: Map<string, SymbolRow[]>;
-  byName: Map<string, SymbolRow[]>;
+  byQualifiedName: Lookup;
+  byName: Lookup;
   imports: Map<string, Map<string, ImportBinding>>;
   /** Java package directories imported with `.*`, by importing source path. */
   wildcardPackages: Map<string, string[]>;
   sourcePaths: Set<string>;
-  supertypes: Map<string, SymbolRow[]>;
+  supertypes: Lookup;
 }
 const TARGETS_VERSION = "2";
+
+/** Documents cannot be inferred as package types or extensionless code modules.
+ * Check unresolved imports too, including C suffix lookup and normalized paths.
+ * Use the source/type index instead of reading every call edge. */
+export function independentDocument(db: SqliteDatabase, path: string): boolean {
+  if (!['.md','.mdx','.rst','.txt'].includes(extname(path).toLowerCase()) || analysisLanguage(path)) return false;
+  const basename = posix.basename(path).toLowerCase();
+  const imports = db.prepare(
+    "SELECT r.to_name FROM sources s CROSS JOIN relations r ON r.source_path=s.path AND r.relation_type='IMPORTS'",
+  ).pluck();
+  for (const target of imports.iterate() as Iterable<string>) {
+    const name = posix.basename(target).toLowerCase();
+    if (name === basename || (name === '.' || name === '..') && target.toLowerCase().includes(basename)) return false;
+  }
+  return true;
+}
+
+// Called inside the source replacement transaction. Deleting symbols nulls
+// inbound targets and deleting relations cascades to their outbound targets.
+// Keep the affected edges only, and restore them after inserting the new IDs.
+export function planTargetUpdate(db: SqliteDatabase, sourceId: string, sourcePath: string, analysis: CodeAnalysis | null) {
+  if (db.prepare("SELECT value FROM metadata WHERE key='relation_targets_version'").pluck().get() !== TARGETS_VERSION) return;
+  const old = db.prepare("SELECT id,name,qualified_name AS qualifiedName FROM symbols WHERE source_id=? ORDER BY rowid")
+    .all(sourceId) as SymbolRow[];
+  const symbols = analysis?.symbols ?? [];
+  if (old.length !== symbols.length) return;
+  const ids = new Map<string,string>();
+  for (const [i, symbol] of old.entries()) {
+    const next = symbols[i]!;
+    if (symbol.qualifiedName !== next.qualifiedName || symbol.name !== next.name) return;
+    ids.set(symbol.id,next.id);
+  }
+  const before = db.prepare(
+    "SELECT r.from_symbol_id AS fromSymbolId,r.from_name AS fromName,r.to_name AS toName,r.relation_type AS relationType," +
+    " r.evidence,t.to_source_path AS path,t.to_symbol_id AS target FROM relations r " +
+    "LEFT JOIN relation_targets t ON t.relation_id=r.id WHERE r.source_id=? ORDER BY r.rowid",
+  ).all(sourceId) as (RelationRow & {path:string|null; target:string|null})[];
+  const after = (analysis?.relations ?? []).map(r => ({...r,sourcePath}));
+  const same = (a: RelationRow, b: RelationRow) => a.relationType === b.relationType && a.fromName === b.fromName
+    && (a.fromSymbolId ? ids.get(a.fromSymbolId) : null) === b.fromSymbolId && a.toName === b.toName
+    && (a.relationType !== 'IMPORTS' || a.evidence === b.evidence);
+  const unchanged = before.length === after.length && before.every((r,i) => same(r,after[i]!));
+  // Inheritance can affect callers in any file. Local imports and calls
+  // otherwise have no effect on resolution outside this source.
+  const heritage = (r: RelationRow) => r.relationType === 'EXTENDS' || r.relationType === 'IMPLEMENTS';
+  if (before.some(heritage) || after.some(heritage)) return;
+  const incoming = old.length ? db.prepare(
+    "SELECT t.relation_id AS id,t.to_symbol_id AS target FROM symbols s JOIN relation_targets t ON t.to_symbol_id=s.id " +
+    "JOIN relations r ON r.id=t.relation_id WHERE s.source_id=? AND r.source_id<>?",
+  ).all(sourceId,sourceId) as {id:string;target:string}[] : [];
+  return () => {
+    if (incoming.length) {
+      const update = db.prepare("UPDATE relation_targets SET to_symbol_id=? WHERE relation_id=?");
+      for (const edge of incoming) update.run(ids.get(edge.target)!,edge.id);
+    }
+    if (!after.length) return;
+    const insert = db.prepare("INSERT INTO relation_targets (relation_id,to_symbol_id,to_source_path) VALUES (?,?,?)");
+    if (unchanged) {
+      for (const [i, edge] of before.entries()) {
+        if (edge.path) insert.run(after[i]!.id,edge.target ? ids.get(edge.target) ?? edge.target : null,edge.path);
+      }
+      return;
+    }
+    // Use indexed lookups for just this file's references, preserving overload order.
+    const lookup = (sql:string): Lookup => {
+      const query = db.prepare("SELECT s.id,s.name,s.qualified_name AS qualifiedName,s.source_path AS sourcePath FROM symbols s " + sql);
+      const cache = new Map<string,SymbolRow[]>();
+      return {get(key) {
+        if (!cache.has(key)) cache.set(key,query.all(key) as SymbolRow[]);
+        return cache.get(key);
+      }};
+    };
+    const context: ResolveContext = {
+      byName:lookup("WHERE s.name=? ORDER BY s.rowid"),
+      byQualifiedName:lookup("WHERE s.qualified_name=? ORDER BY s.rowid"),
+      supertypes:lookup("JOIN relation_targets t ON t.to_symbol_id=s.id JOIN relations r ON r.id=t.relation_id " +
+        "WHERE r.from_symbol_id=? AND r.relation_type IN ('EXTENDS','IMPLEMENTS') ORDER BY r.rowid"),
+      imports:new Map(), wildcardPackages:new Map(),
+      sourcePaths:new Set(db.prepare("SELECT path FROM sources").pluck().all() as string[]),
+    };
+    const imports = bindImports(after,context);
+    for (const edge of after) {
+      if (edge.relationType === 'IMPORTS') {
+        const path = imports.get(edge.id);
+        if (path) insert.run(edge.id,null,path);
+      } else {
+        const target = resolveSymbol(edge,context);
+        if (target) insert.run(edge.id,target.id,target.sourcePath);
+      }
+    }
+  };
+}
 
 /** Resolve once after indexing; searches only traverse persisted IDs and paths. */
 export async function rebuildRelationTargets(
@@ -58,25 +152,11 @@ export async function rebuildRelationTargets(
     SELECT id, source_path AS sourcePath, from_symbol_id AS fromSymbolId, from_name AS fromName, to_name AS toName,
            relation_type AS relationType, evidence FROM relations
   `).all() as RelationRow[];
-  const pathIndex: PathIndex = new Map();
-  for (const path of sourcePaths) append(pathIndex, posix.basename(path).toLowerCase(), path);
+  const supertypes = new Map<string, SymbolRow[]>();
   const context: ResolveContext = {
-    byQualifiedName, byName, imports: new Map(), wildcardPackages: new Map(), sourcePaths, supertypes: new Map(),
+    byQualifiedName, byName, imports: new Map(), wildcardPackages: new Map(), sourcePaths, supertypes,
   };
-  const importPaths = new Map<string, string>();
-  const javaDirectories = [...new Set([...sourcePaths].filter((path) => path.endsWith(".java")).map((path) => posix.dirname(path)))];
-  const wildcardCache = new Map<string, string | null>();
-  for (const relation of relations) {
-    if (relation.relationType !== "IMPORTS") continue;
-    const wildcard = javaWildcardPackage(relation, javaDirectories, wildcardCache);
-    if (wildcard) append(context.wildcardPackages, relation.sourcePath, wildcard);
-    const resolved = resolveImport(relation, sourcePaths, pathIndex);
-    if (!resolved) continue;
-    importPaths.set(relation.id, resolved.path);
-    const bindings = context.imports.get(relation.sourcePath) ?? new Map<string, ImportBinding>();
-    context.imports.set(relation.sourcePath, bindings);
-    for (const [local, name] of resolved.bindings) bindings.set(local, { path: resolved.path, name });
-  }
+  const importPaths = bindImports(relations, context);
   // Supertypes first, so calls can find members a type inherits.
   const heritageTargets = new Map<string, SymbolRow>();
   for (const relation of relations) {
@@ -84,7 +164,7 @@ export async function rebuildRelationTargets(
     const target = resolveSymbol(relation, context);
     if (!target) continue;
     heritageTargets.set(relation.id, target);
-    append(context.supertypes, relation.fromSymbolId, target);
+    append(supertypes, relation.fromSymbolId, target);
   }
   db.transaction(() => {
     db.prepare("DELETE FROM metadata WHERE key = 'relation_targets_version'").run();
@@ -112,6 +192,27 @@ export async function rebuildRelationTargets(
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
   db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES ('relation_targets_version', ?)").run(TARGETS_VERSION);
+}
+
+function bindImports(relations: RelationRow[], context: ResolveContext) {
+  const { sourcePaths } = context;
+  const pathIndex: PathIndex = new Map();
+  for (const path of sourcePaths) append(pathIndex, posix.basename(path).toLowerCase(), path);
+  const importPaths = new Map<string, string>();
+  const javaDirectories = [...new Set([...sourcePaths].filter((path) => path.endsWith(".java")).map((path) => posix.dirname(path)))];
+  const wildcardCache = new Map<string, string | null>();
+  for (const relation of relations) {
+    if (relation.relationType !== "IMPORTS") continue;
+    const wildcard = javaWildcardPackage(relation, javaDirectories, wildcardCache);
+    if (wildcard) append(context.wildcardPackages, relation.sourcePath, wildcard);
+    const resolved = resolveImport(relation, sourcePaths, pathIndex);
+    if (!resolved) continue;
+    importPaths.set(relation.id, resolved.path);
+    const bindings = context.imports.get(relation.sourcePath) ?? new Map<string, ImportBinding>();
+    context.imports.set(relation.sourcePath, bindings);
+    for (const [local, name] of resolved.bindings) bindings.set(local, { path: resolved.path, name });
+  }
+  return importPaths;
 }
 
 function resolveSymbol(relation: RelationRow, context: ResolveContext): SymbolRow | null {

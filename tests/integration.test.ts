@@ -318,7 +318,7 @@ describe("Project Context core", () => {
         evidence: { path: "README.md", changeKind: "added", previousHash: null },
       });
 
-      const second = await app.index(project.id);
+      const second = await app.index(project.id, { verifyContent: true });
       expect(second.generatedCandidates).toEqual([]);
       expect(app.candidates(project.id).filter((candidate) => candidate.sourceRef === "README.md")).toHaveLength(1);
 
@@ -332,7 +332,7 @@ describe("Project Context core", () => {
       expect(changed.generatedCandidates).toHaveLength(1);
       expect(changed.generatedCandidates[0]).toMatchObject({
         sourceKind: "file",
-        evidence: { path: "README.md", changeKind: "updated" },
+        evidence: { path: "README.md", changeKind: "updated", previousHash: fileCandidate!.evidence.currentHash },
       });
       expect(app.candidates(project.id)).toHaveLength(1);
       expect(app.candidates(project.id, "superseded")[0]?.id).toBe(firstCandidateId);

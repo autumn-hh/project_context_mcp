@@ -31,6 +31,17 @@ describe("integer n-gram storage", () => {
 
   const matches = () => matchingNgramItems(db, "子串检索", 10).map((item) => item.kind);
 
+  it("reuses full insert batches without mixing item IDs or losing the tail", () => {
+    migrateProject(db);
+    const text = Array.from({length: 601}, (_, i) => String(i).padStart(3, "0")).join(" ");
+    for (const id of ["first", "second"]) replaceItemNgrams(db, "chunk", id, text);
+    const terms = db.prepare("SELECT term FROM search_ngrams WHERE item_id=? ORDER BY term").pluck();
+    expect(terms.all("first")).toEqual(text.split(" "));
+    replaceItemNgrams(db, "chunk", "first", "abc");
+    expect(terms.all("first")).toEqual(["abc"]);
+    expect(terms.all("second")).toEqual(text.split(" "));
+  });
+
   it("starts a new database with a current index and finds Han substrings", async () => {
     migrateProject(db);
     expect(isNgramIndexCurrent(db)).toBe(true);

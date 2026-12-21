@@ -6,6 +6,10 @@ export interface QueryAnalysis {
 
 // These are recall hints, never evidence that two project entities are equivalent.
 const hints = new Map<string, string[]>([
+  ["记忆", ["memory", "recall"]], ["召回", ["recall"]], ["检索", ["search", "retrieval"]],
+  ["节点", ["graph", "node"]], ["文件检索", ["fileSearch", "findFiles"]],
+  ["组装", ["compact", "context"]], ["预算", ["budget", "budgetTokens"]],
+  ["采集", ["capture"]], ["详情", ["detail", "details"]], ["过期", ["expiry", "expiresAt"]],
   ["订单", ["order"]], ["支付时间", ["payTime", "paidAt", "pay_time"]],
   ["支付状态", ["payStatus", "paymentStatus"]], ["订单状态", ["orderStatus", "order_status"]],
   ["支付", ["payment"]], ["筛选", ["filter"]], ["导出", ["export"]],
@@ -14,6 +18,20 @@ const hints = new Map<string, string[]>([
   ["部署", ["deploy", "deployment"]], ["上线", ["deploy", "release"]],
   ["发布包", ["release", "artifact"]], ["回滚", ["rollback"]], ["迁移", ["migration"]],
 ]);
+// Keep scope verification separate from broad search expansion. Each concept
+// contributes at most one vote, even when several synonyms occur in a chunk.
+const evidenceHints = new Map<string, string[]>([...hints,
+  ['记忆', ['memory']], ['个人', ['user', 'personal']], ['图谱', ['graph']],
+  ['关系图', ['graph']], ['扩展', ['extension', 'plugin']],
+]);
+
+const evidenceWord = new RegExp([...evidenceHints.keys()].sort((a, b) => b.length - a.length).join('|'), 'gu');
+export function scopeEvidenceGroups(query: string, title: string): string[][] {
+  const concepts = new Set(query.slice(0, 2048).match(evidenceWord));
+  return [...concepts].filter(term => title.includes(term)).slice(0, 8)
+    .map(term => evidenceHints.get(term)!.map(alias => alias.toLowerCase()));
+}
+
 const businessWord = new RegExp('(' + [...hints.keys()].sort((a, b) => b.length - a.length).join('|') + ')', 'gu');
 const filler = /帮我|请问|一下|看一下|为什么|哪里|怎么|找到|查找|这个|新增|增加|修改|修复|管理|页面|功能|同时|支持|之后|逻辑|一个|的/gu;
 const stopWords = new Set(["a", "the", "to", "in", "of", "and", "please", "find", "show", "me", "fix", "modify", "add"]);
@@ -52,7 +70,12 @@ export function analyzeQuery(query: string): QueryAnalysis {
   }
   const terms = [...new Set([...paths, ...words, ...parts])].slice(0, 12);
   const direct = new Set(terms.map(term => term.toLowerCase()));
-  const expandedTerms = [...new Set(terms.flatMap(term => hints.get(term) ?? []))]
+  const actions: string[] = [];
+  if (terms.includes('记忆') && /检索|召回|查找/.test(input)) actions.push('recallMemories', 'relatedGraphMemories');
+  if (terms.includes('检索') && input.includes('文件')) actions.push('findFiles', 'rankFiles');
+  if (terms.includes('预算') && /组装|上下文/.test(input)) actions.push('compactContext', 'packCompact');
+  if (terms.includes('详情') && input.includes('采集')) actions.push('detailSession', 'saveDetail');
+  const expandedTerms = [...new Set([...actions, ...terms.flatMap(term => hints.get(term) ?? [])])]
     .filter(term => !direct.has(term.toLowerCase())).slice(0, 8);
   return { intent: paths.length === 1 && input === paths[0] ? "locate" : detectIntent(input), terms, expandedTerms };
 }

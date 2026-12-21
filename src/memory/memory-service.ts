@@ -170,11 +170,12 @@ export function detectMemoryDrift(db: SqliteDatabase): string[] {
 
 export function listMemories(
   db: SqliteDatabase, status = "active", limit = 50, summaries: "include" | "exclude" | "only" = "include",
+  offset = 0,
 ): MemoryRecord[] {
   const typeFilter = summaries === "exclude" ? " AND type <> 'task-summary'"
     : summaries === "only" ? " AND type = 'task-summary'" : "";
-  const rows = db.prepare(`SELECT * FROM memories WHERE status = ?${typeFilter} ORDER BY updated_at DESC LIMIT ?`)
-    .all(status, limit) as MemoryRow[];
+  const rows = db.prepare(`SELECT * FROM memories WHERE status = ?${typeFilter} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`)
+    .all(status, limit, offset) as MemoryRow[];
   return rows.map(mapMemory);
 }
 

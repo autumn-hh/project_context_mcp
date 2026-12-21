@@ -261,6 +261,7 @@ it("preserves a v13 CodeTerminal link, in-flight delivery and request receipt du
     DROP TABLE new_links;
     CREATE INDEX task_execution_links_target_idx ON task_execution_links(project_id,session_id);
     DROP TABLE task_instruction_local_requests;
+    DROP TABLE memory_event_receipts;
     PRAGMA user_version=13;`);
   expect(sessionExecutorMayHaveJobs(writer)).toBe(true);
   expect(writer.pragma("user_version", { simple: true })).toBe(13);

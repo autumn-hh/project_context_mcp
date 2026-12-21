@@ -1,7 +1,7 @@
 import type { SqliteDatabase } from "./database.js";
 
 export const REGISTRY_SCHEMA_VERSION = 3;
-export const PROJECT_SCHEMA_VERSION = 14;
+export const PROJECT_SCHEMA_VERSION = 15;
 
 export function migrateRegistry(db: SqliteDatabase): void {
   migrate(db, "projects", [{ version: 1, sql: `
@@ -387,6 +387,15 @@ export function migrateProject(db: SqliteDatabase): void {
       instruction_id TEXT PRIMARY KEY REFERENCES task_instructions(id),
       mode TEXT NOT NULL CHECK(mode IN ('new','existing')),
       session_id TEXT
+    );
+    ` },
+    { version: 15, sql: `
+    CREATE TABLE memory_event_receipts (
+      source_kind TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      memory_id TEXT NOT NULL UNIQUE REFERENCES memories(id),
+      PRIMARY KEY (source_kind, event_id)
     );
     ` },
   ]);

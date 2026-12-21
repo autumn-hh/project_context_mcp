@@ -1,6 +1,6 @@
-import { readFile, readdir, stat } from "node:fs/promises";
+import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { isUtf8 } from "node:buffer";
-import { join, relative, sep } from "node:path";
+import { join } from "node:path";
 import type { Ignore } from "ignore";
 import type { SqliteDatabase } from "../storage/database.js";
 import type { ProjectRecord } from "../projects/project-service.js";
@@ -13,13 +13,13 @@ import {
   isGeneratedTextArtifact,
   isLowRelevanceSourcePath,
   isSensitivePath,
-  projectIgnoreMatcher,
+  projectIgnoreRules, PROJECT_IGNORE_FILES,
 } from "./file-policy.js";
 import { analyzeCode, CODE_ANALYSIS_VERSION, type CodeAnalysis } from "../code-intelligence/tree-sitter-analyzer.js";
 import { analysisLanguage, ANALYZER_VERSIONS, type AnalysisLanguage } from "../code-intelligence/languages.js";
-import { rebuildRelationTargets } from "../code-intelligence/relation-targets.js";
+import { independentDocument, planTargetUpdate, rebuildRelationTargets } from "../code-intelligence/relation-targets.js";
 import {
-  hasLegacyNgrams, convertLegacyNgrams, deleteItemNgrams, deleteItemsNgrams, hasItemNgrams, rebuildNgramIndexIfNeeded, replaceItemNgrams,
+  hasLegacyNgrams, convertLegacyNgrams, deleteItemsNgrams, hasItemNgrams, rebuildNgramIndexIfNeeded, replaceItemNgrams,
 } from "../search/ngram-index.js";
 import {
   isStorageSpaceFailure, migrationFailureMessage, probeSpace, type SpaceProbe,
@@ -27,9 +27,16 @@ import {
 import { ProjectContextError } from "../shared/errors.js";
 import { createRunLogger } from "./run-log.js";
 import { INTERRUPTED_RUN_ERRORS } from "./index-lease.js";
+import { markStage } from "../monitor/trace.js";
 import { readContentProtection, saveContentProtection, safeReportPath, type ContentProtectionReport } from "./content-protection.js";
 
 const MAX_FILE_SIZE = 1_000_000;
+const STAT_BATCH_SIZE = 8;
+// New background inserts only. Release the writer between batches even on
+// large projects, and never keep the transaction open across filesystem I/O.
+const INSERT_BATCH_FILES = 48;
+const INSERT_BATCH_BYTES = 256 * 1024;
+const INSERT_BATCH_MS = 100;
 const CHUNK_CHAR_LIMIT = 4_000;
 const SOURCE_REMOVAL_BATCH_SIZE = 200;
 const DELETE_ID_BATCH_SIZE = 900;
@@ -55,6 +62,10 @@ const NGRAM_CONVERSION_SPACE_RATIO = 0.25;
 const NGRAM_CONVERSION_SPACE_FLOOR_BYTES = 64 * 1024 * 1024;
 
 export interface IndexMetrics {
+  insertBatches?: number;
+  trigger?: string;
+  fullScanReason?: string;
+  changedPaths?: number;
   read: number;
   analyzed: number;
   reused: number;
@@ -95,6 +106,9 @@ export interface IndexProgress {
 }
 
 export interface IndexOptions {
+  trigger?: string | undefined;
+  /** Watcher hints only. Never use them without a clean, compatible baseline. */
+  changedPaths?: readonly string[] | undefined;
   verifyContent?: boolean;
   signal?: AbortSignal;
   onProgress?: (progress: IndexProgress) => void | Promise<void>;
@@ -185,10 +199,18 @@ function sourceNeedsTierRefresh(db: SqliteDatabase, sourceId: string, fullIndex:
   return hasItemNgrams(db, "chunk", chunks);
 }
 
+export interface IndexedWrite {
+  sourceId: string;
+  path: string;
+  previousHash: string | null;
+  currentHash: string;
+}
+
 export async function indexProject(
   db: SqliteDatabase,
   project: ProjectRecord,
   options: IndexOptions = {},
+  writes?: IndexedWrite[],
 ): Promise<IndexResult> {
   const start = performance.now();
   const runId = options.runId ?? createId("idx");
@@ -201,6 +223,7 @@ export async function indexProject(
   if (interruptedRuns > 0) log.record(`已将 ${interruptedRuns} 条超过 24 小时仍未结束的索引记录标记为失败。`, undefined, "warn");
 
   const metrics: IndexMetrics = {
+    trigger: options.trigger ?? (options.changedPaths ? "paths" : "direct"),
     read: 0, analyzed: 0, reused: 0, invalidPaths: 0, deferred: 0, analysisRefreshes: 0, contentVerification: false,
     scanMs: 0, readMs: 0, analysisMs: 0, writeMs: 0, cleanupMs: 0, searchMs: 0, relationsMs: 0, totalMs: 0,
   };
@@ -217,9 +240,10 @@ export async function indexProject(
   const contentProtection: ContentProtectionReport = {
     runId, completed: false, checkedAt: startedAt, skipped: [], redacted: [],
   };
+  let restoreWriteSettings: (() => void) | undefined;
   try {
     const staleLanguages = staleAnalysisLanguages(db);
-    const matcher = projectIgnoreMatcher(project.rootPath);
+    const { matcher, fingerprint } = projectIgnoreRules(project.rootPath);
 
     const verifyContent = options.verifyContent === true || contentVerificationDue(db, startedAt);
     metrics.contentVerification = verifyContent;
@@ -227,20 +251,106 @@ export async function indexProject(
       ? "调用方要求读取全部文件核对内容。"
       : "本次读取全部文件核对内容：内容规则已变化，或距上次全量核对超过 24 小时。");
     // Re-read files whose redactions the protection report lists, so the rebuilt report stays complete.
-    const redactedPaths = new Set(readContentProtection(db)?.redacted.map((item) => item.path));
-    const existingRows = db.prepare("SELECT id, path, content_hash, size_bytes, modified_ms, indexed_at FROM sources").all() as SourceRow[];
+    const previous = readContentProtection(db);
+    const redactedPaths = new Set(previous?.redacted.map((item) => item.path));
+    const scanStart = performance.now();
+    const hints = new Set(options.changedPaths);
+    const reason = verifyContent ? "verify" : interruptedRuns ? "interrupted" : staleLanguages.size ? "analysis-version"
+      : !previous?.completed ? "no-baseline" : !hints.size ? metrics.trigger
+      : db.prepare("SELECT value FROM metadata WHERE key='index_ignore_rules'").pluck().get() !== fingerprint ? "ignore-rules"
+      : db.prepare("SELECT 1 FROM metadata WHERE key=?").get(DEFERRED_SOURCES_KEY) ? "deferred" : undefined;
+    const delta = reason ? null : await resolveChanges(db, project.rootPath, matcher, hints, options.signal);
+    if (!delta) {
+      metrics.fullScanReason = reason ?? "unresolved-path";
+      log.record(`全量扫描触发来源 ${metrics.trigger}，原因 ${metrics.fullScanReason}。`);
+    }
+    if (delta && previous) {
+      metrics.changedPaths = hints.size;
+      contentProtection.skipped = previous.skipped.filter(item => !hints.has(item.path));
+      contentProtection.redacted = previous.redacted.filter(item => !hints.has(item.path));
+      log.record(`局部更新：检查 ${hints.size} 条变更路径。`);
+    }
+    const select = "SELECT id, path, content_hash, size_bytes, modified_ms, indexed_at FROM sources";
+    // Missing-row cleanup below must only see the paths this scan owns.
+    const existingRows = (delta
+      ? db.prepare(select + " WHERE path IN (" + [...hints].map(() => "?").join(",") + ")").all(...hints)
+      : db.prepare(select).all()) as SourceRow[];
     const existingByPath = new Map(existingRows.map((row) => [row.path, row]));
+    if (!delta && !existingRows.length && !options.onProgress) {
+      restoreWriteSettings = tuneInitialWrites(db);
+    }
+    const removeItems = replacementRemover(db, delta?.length);
+    const onlyPath = delta && hints.size === 1 ? [...hints][0] : undefined;
+    const independent = onlyPath && (!existingRows.length || !delta?.length)
+      && (!existingRows.length || (!db.prepare("SELECT 1 FROM symbols WHERE source_id=?").get(existingRows[0]!.id)
+        && !db.prepare("SELECT 1 FROM relations WHERE source_id=?").get(existingRows[0]!.id)))
+      ? independentDocument(db,onlyPath) : false;
     const seen = new Set<string>();
     const deferred = deferredSources(db, existingRows);
     const retry = new Set<string>();
     const unknown: UnreadableEntries = { fileParents: new Set(), directoryParents: new Set() };
 
-    const scanStart = performance.now();
-    for await (const absolutePath of walk(project.rootPath, matcher, result, options, unknown)) {
+    // Only batch new files on background scans. Never hold SQLite's writer across
+    // filesystem awaits or progress callbacks. Nested file transactions become
+    // savepoints, so an invalid source need not discard its neighbours.
+    type Insert = Parameters<typeof replaceSource>[1];
+    const inserts: Insert[] = [];
+    let insertBytes = 0;
+    const commitInserts = db.transaction(() => {
+      const start = performance.now();
+      const outcomes: Array<{ input: Insert; failure?: string }> = [];
+      for (const input of inserts) {
+        try {
+          replaceSource(db, input);
+          outcomes.push({ input });
+        } catch (error) {
+          if (!db.inTransaction) throw error;
+          outcomes.push({ input, failure: error instanceof Error ? error.message : String(error) });
+        }
+        if (performance.now() - start >= INSERT_BATCH_MS) break;
+      }
+      return outcomes;
+    });
+    const flushInserts = async () => {
+      while (inserts.length) {
+        throwIfCancelled(options.signal);
+        const start = performance.now();
+        const outcomes = commitInserts.immediate();
+        metrics.insertBatches = (metrics.insertBatches ?? 0) + 1;
+        metrics.writeMs += performance.now() - start;
+        inserts.splice(0, outcomes.length);
+        for (const { input, failure } of outcomes) {
+          const { sourceId, relativePath: path, contentHash } = input;
+          if (failure !== undefined) {
+            result.errors.push({ kind: "file-processing", path: safeReportPath(path), message: failure });
+            contentProtection.skipped.push({ path: safeReportPath(path), reason: "file-processing-error" });
+            log.record("文件处理失败，详情见错误记录。", path, "error");
+            continue;
+          }
+          writes?.push({ sourceId, path, previousHash: null, currentHash: contentHash });
+          result.indexed++;
+          log.record("已更新文件索引。", path);
+        }
+        if (inserts.length) await yieldToEventLoop();
+      }
+      insertBytes = 0;
+    };
+
+    const files = delta ?? walk(project.rootPath, matcher, result, options, unknown);
+    if (delta) result.visited = delta.length;
+    const reusable = verifyContent ? undefined : existingByPath;
+    // Publish committed counts for other MCP windows without per-file writes.
+    const progress = db.prepare("UPDATE index_runs SET scanned=?, indexed=?, skipped=? WHERE id=? AND status='running'");
+    let nextUpdate = performance.now() + 1000;
+    for await (const { absolutePath, relativePath, metadata, invalidate } of withMetadata(files, reusable)) {
+      if (performance.now() >= nextUpdate) {
+        progress.run(result.scanned, result.indexed, result.skipped, runId);
+        nextUpdate = performance.now() + 1000;
+      }
+      if (inserts.length && (inserts.length >= INSERT_BATCH_FILES || insertBytes >= INSERT_BATCH_BYTES
+          || existingByPath.has(relativePath) || Date.now() - Date.parse(inserts[0]!.indexedAt) >= INSERT_BATCH_MS)) await flushInserts();
       throwIfCancelled(options.signal);
-      const relativePath = relative(project.rootPath, absolutePath).split(sep).join("/");
-      if (matcher.ignores(relativePath)) continue;
-      if (isSensitivePath(relativePath) || !isCandidateTextFile(relativePath)) {
+      if (metadata === null) {
         contentProtection.skipped.push({
           path: safeReportPath(relativePath),
           reason: isSensitivePath(relativePath) ? "sensitive-path" : "unsupported-file",
@@ -250,7 +360,7 @@ export async function indexProject(
       result.scanned += 1;
       seen.add(relativePath);
       try {
-        const info = await stat(absolutePath);
+        const info = await metadata();
         if (info.size > MAX_FILE_SIZE) {
           if (existingByPath.has(relativePath)) deleteSource(db, existingByPath.get(relativePath)!.id);
           result.skipped += 1;
@@ -263,13 +373,15 @@ export async function indexProject(
         const language = fullIndex ? analysisLanguage(relativePath) : null;
         const recovering = existing && deferred.has(existing.id);
         const refreshAnalysis = language !== null && (recovering || staleLanguages.has(language));
-        if (existing && !recovering && !verifyContent && !refreshAnalysis && unchangedOnDisk(existing, info)
+        if (existing && !hints.has(relativePath) && !recovering && !verifyContent && !refreshAnalysis && unchangedOnDisk(existing, info)
           && !redactedPaths.has(safeReportPath(relativePath))) {
           metrics.reused++;
           result.skipped += 1;
           log.record("文件未修改，复用已有索引。", relativePath);
           continue;
         }
+        // Reads, writes and progress hooks can make the rest of the batch stale.
+        invalidate?.();
         const readStart = performance.now();
         const buffer = await readFile(absolutePath);
         metrics.read++;
@@ -308,7 +420,7 @@ export async function indexProject(
             // Text indexes still match the content; only extraction rules changed.
             const analysis = analyze(relativePath, content);
             const writeStart = performance.now();
-            replaceCodeAnalysis(db, existing.id, relativePath, info, analysis);
+            replaceCodeAnalysis(db, existing.id, relativePath, info, analysis, removeItems);
             metrics.writeMs += performance.now() - writeStart;
             metrics.analysisRefreshes++;
             result.indexed += 1;
@@ -325,16 +437,30 @@ export async function indexProject(
         }
         const analysis = fullIndex ? analyze(relativePath, content) : null;
         const writeStart = performance.now();
-        replaceSource(db, {
-          sourceId: existing?.id ?? `src_${sha256(relativePath).slice(0, 24)}`,
+        const sourceId = existing?.id ?? `src_${sha256(relativePath).slice(0, 24)}`;
+        const input: Insert = {
+          sourceId,
+          removeItems: existing ? removeItems : undefined,
+          independent,
           relativePath,
           content,
           contentHash,
           sizeBytes: info.size,
           modifiedMs: info.mtimeMs,
+          indexedAt: nowIso(),
           analysis,
           fullIndex,
-        });
+        };
+        if (!existing && !options.onProgress && !delta && info.size <= INSERT_BATCH_BYTES) {
+          inserts.push(input);
+          insertBytes += info.size;
+          continue;
+        }
+        replaceSource(db, input);
+        // Only committed content changes can produce new file candidates.
+        if (existing?.content_hash !== contentHash) {
+          writes?.push({ sourceId, path: relativePath, previousHash: existing?.content_hash ?? null, currentHash: contentHash });
+        }
         metrics.writeMs += performance.now() - writeStart;
         result.indexed += 1;
         log.record("已更新文件索引。", relativePath);
@@ -349,7 +475,12 @@ export async function indexProject(
       }
     }
 
+    await flushInserts();
+    restoreWriteSettings?.();
+    restoreWriteSettings = undefined;
     metrics.scanMs = performance.now() - scanStart;
+    markStage('scan', scanStart);
+    const finalizeStart = performance.now();
     metrics.invalidPaths = result.errors.filter(e => e.kind === "path-encoding").length;
     await reportProgress(options, result, "finalizing");
     throwIfCancelled(options.signal);
@@ -364,7 +495,7 @@ export async function indexProject(
       return false;
     });
     metrics.deferred = retry.size;
-    const removeBatch = db.transaction((rows: SourceRow[]) => deleteSources(db, rows.map((row) => row.id), false));
+    const removeBatch = db.transaction((rows: SourceRow[]) => deleteSources(db, rows.map((row) => row.id), !!delta, independent));
     for (let offset = 0; offset < missingRows.length; offset += SOURCE_REMOVAL_BATCH_SIZE) {
       const batch = missingRows.slice(offset, offset + SOURCE_REMOVAL_BATCH_SIZE);
       // Reserve the writer before reading IDs. A deferred WAL snapshot cannot
@@ -375,7 +506,7 @@ export async function indexProject(
       await yieldToEventLoop();
       throwIfCancelled(options.signal);
     }
-    if (missingRows.length > 0) {
+    if (!delta && missingRows.length > 0) {
       await removeOrphanedFtsRows(db, "chunks_fts", "chunk_id", "chunks", result, options);
       await removeOrphanedFtsRows(db, "symbols_fts", "symbol_id", "symbols", result, options);
     }
@@ -411,7 +542,9 @@ export async function indexProject(
     await rebuildNgramIndexIfNeeded(db, searchIndexBatches);
     metrics.searchMs = performance.now() - searchStart;
     const relationsStart = performance.now();
-    await rebuildRelationTargets(db, result.indexed > 0 || result.removed > 0, {
+    // Writes invalidate the version in their own transaction whenever
+    // the source path set, symbols or outgoing relations can change.
+    await rebuildRelationTargets(db, false, {
       ...(options.signal ? { signal: options.signal } : {}),
       onBatch: () => reportProgress(options, result, "finalizing", "relation targets"),
     });
@@ -426,12 +559,15 @@ export async function indexProject(
       } else if (deferred.size) {
         db.prepare("DELETE FROM metadata WHERE key = ?").run(DEFERRED_SOURCES_KEY);
       }
-      if (result.errors.length !== metrics.invalidPaths) return;
+      if (delta || result.errors.length !== metrics.invalidPaths) return;
+      db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES ('index_ignore_rules', ?), ('last_full_index', ?)")
+        .run(fingerprint, runId);
       db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES ('code_analysis_version', ?)")
         .run(CODE_ANALYSIS_VERSION);
       db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)")
         .run(ANALYZER_VERSIONS_KEY, JSON.stringify(ANALYZER_VERSIONS));
       if (verifyContent) {
+        db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES ('last_verified_index', ?)").run(runId);
         db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)")
           .run(CONTENT_VERIFICATION_KEY, JSON.stringify({ fingerprint: CONTENT_FINGERPRINT, verifiedAt: startedAt }));
       }
@@ -441,6 +577,7 @@ export async function indexProject(
     contentProtection.checkedAt = nowIso();
     saveContentProtection(db, contentProtection);
     finishRun(db, result, "completed");
+    markStage('finalize', finalizeStart);
     metrics.totalMs = performance.now() - start;
     log.setMetrics(metrics);
     log.record(`索引完成：扫描 ${result.scanned}，更新 ${result.indexed}，跳过 ${result.skipped}，移除索引 ${result.removed}，错误 ${result.errors.length}。`, undefined, result.errors.length ? "warn" : "info", true);
@@ -459,16 +596,30 @@ export async function indexProject(
       throw new ProjectContextError("INDEX_CANCELLED", error.message);
     }
     throw error;
+  } finally {
+    restoreWriteSettings?.();
   }
+}
+
+// Frequent checkpoints rewrite hot term pages during the initial load. Only
+// tune default WAL connections. Keep synchronous, journal mode and any custom
+// checkpoint policy intact. The threshold is measured in database pages.
+function tuneInitialWrites(db: SqliteDatabase): (() => void) | undefined {
+  const read = (key: string) => db.pragma(key, { simple: true });
+  if (read("journal_mode") !== "wal" || read("wal_autocheckpoint") !== 1000) return;
+  const pages = Math.floor(32 * 1024 * 1024 / Number(read("page_size")));
+  if (pages <= 1000) return;
+  db.pragma(`wal_autocheckpoint = ${pages}`);
+  return () => { db.pragma("wal_autocheckpoint = 1000"); };
 }
 
 function deleteSource(db: SqliteDatabase, sourceId: string): void {
   db.transaction(() => deleteSources(db, [sourceId], true)).immediate();
 }
 
-function deleteSources(db: SqliteDatabase, sourceIds: string[], deleteFts: boolean): void {
+function deleteSources(db: SqliteDatabase, sourceIds: string[], deleteFts: boolean, independent = false): void {
   if (sourceIds.length === 0) return;
-  db.prepare("DELETE FROM metadata WHERE key = 'relation_targets_version'").run();
+  if (!independent) db.prepare("DELETE FROM metadata WHERE key = 'relation_targets_version'").run();
   const sourcePlaceholders = sourceIds.map(() => "?").join(", ");
   const chunkIds = db.prepare(`SELECT id FROM chunks WHERE source_id IN (${sourcePlaceholders})`)
     .pluck().all(...sourceIds) as string[];
@@ -491,6 +642,23 @@ function deleteSearchItems(
 ): void {
   deleteItemsNgrams(db, kind, ids);
   if (!fts) return;
+  // FTS5 cannot seek by the UNINDEXED chunk_id. Narrow candidates by the
+  // indexed path, then verify exact IDs (including duplicate legacy rows).
+  if (kind === "chunk" && ids.length && ids.length <= DELETE_ID_BATCH_SIZE) {
+    const path = db.prepare("SELECT source_path FROM chunks WHERE id=?").pluck().get(ids[0]) as string | undefined;
+    if (path && /[a-z0-9]/i.test(path)) {
+      const phrase = 'source_path : "' + path.replaceAll('"', '""') + '"';
+      const rows = db.prepare("SELECT rowid, chunk_id FROM chunks_fts WHERE chunks_fts MATCH ? AND source_path=?")
+        .all(phrase, path) as { rowid: number; chunk_id: string }[];
+      const wanted = new Set(ids);
+      const matches = rows.filter(row => wanted.has(row.chunk_id));
+      if (new Set(matches.map(row => row.chunk_id)).size === wanted.size) {
+        const remove = db.prepare("DELETE FROM chunks_fts WHERE rowid=? AND chunk_id=?");
+        for (const row of matches) remove.run(row.rowid, row.chunk_id);
+        return;
+      }
+    }
+  }
   for (let offset = 0; offset < ids.length; offset += DELETE_ID_BATCH_SIZE) {
     const batch = ids.slice(offset, offset + DELETE_ID_BATCH_SIZE);
     db.prepare(`DELETE FROM ${fts.table} WHERE ${fts.idColumn} IN (${batch.map(() => "?").join(", ")})`).run(...batch);
@@ -531,26 +699,64 @@ function deleteRowsById(db: SqliteDatabase, table: "chunks" | "symbols", ids: st
   }
 }
 
+// FTS5 item IDs are UNINDEXED. Locate old rows once per table per run, lazily.
+// Each path is processed once under the index lease. Keep duplicate rows from
+// interrupted legacy runs and guard against rowid reuse inside the transaction.
+function replacementRemover(db: SqliteDatabase, localCount: number | undefined) {
+  const tables = new Map<string, Map<string, number | number[]>>();
+  return (kind: "chunk" | "symbol", sourceId: string) => {
+    const table = kind === "chunk" ? "chunks" : "symbols";
+    const ids = db.prepare(`SELECT id FROM ${table} WHERE source_id = ?`).pluck().all(sourceId) as string[];
+    if (!ids.length) return;
+    // Watch batches can seek chunks by path. Symbols have no indexed path.
+    if (localCount === 1 || (localCount && kind === "chunk")) {
+      deleteSearchItems(db, kind, kind === "chunk" ? { table: "chunks_fts", idColumn: "chunk_id" }
+        : { table: "symbols_fts", idColumn: "symbol_id" }, ids);
+      return;
+    }
+    deleteItemsNgrams(db, kind, ids);
+    let rows = tables.get(table);
+    if (!rows) {
+      rows = new Map<string, number | number[]>();
+      const query = db.prepare(`SELECT rowid, ${kind}_id AS id FROM ${table}_fts`);
+      for (const { id, rowid } of query.iterate() as Iterable<{ id: string; rowid: number }>) {
+        const prior = rows.get(id);
+        if (Array.isArray(prior)) prior.push(rowid);
+        else rows.set(id, prior === undefined ? rowid : [prior, rowid]);
+      }
+      tables.set(table, rows);
+    }
+    const remove = db.prepare(`DELETE FROM ${table}_fts WHERE rowid = ? AND ${kind}_id = ?`);
+    for (const id of ids) {
+      const match = rows.get(id);
+      if (match === undefined) continue;
+      for (const rowid of Array.isArray(match) ? match : [match]) remove.run(rowid, id);
+    }
+  };
+}
+
 function replaceSource(db: SqliteDatabase, input: {
+  independent: boolean;
+  removeItems: ReturnType<typeof replacementRemover> | undefined;
   sourceId: string;
   relativePath: string;
   content: string;
   contentHash: string;
   sizeBytes: number;
   modifiedMs: number;
+  indexedAt: string;
   analysis: CodeAnalysis | null;
   fullIndex: boolean;
 }): void {
   const chunks = chunkText(input.content);
   const transaction = db.transaction(() => {
-    db.prepare("DELETE FROM metadata WHERE key = 'relation_targets_version'").run();
-    db.prepare("DELETE FROM chunks_fts WHERE chunk_id IN (SELECT id FROM chunks WHERE source_id = ?)")
-      .run(input.sourceId);
-    for (const id of db.prepare("SELECT id FROM chunks WHERE source_id = ?").pluck().all(input.sourceId) as string[]) {
-      deleteItemNgrams(db, "chunk", id);
+    const restore = input.removeItems && planTargetUpdate(db,input.sourceId,input.relativePath,input.analysis);
+    if (!restore && !input.independent) db.prepare("DELETE FROM metadata WHERE key = 'relation_targets_version'").run();
+    if (input.removeItems) {
+      input.removeItems("chunk", input.sourceId);
+      db.prepare("DELETE FROM chunks WHERE source_id = ?").run(input.sourceId);
+      deleteCodeAnalysis(db, input.sourceId, input.removeItems);
     }
-    db.prepare("DELETE FROM chunks WHERE source_id = ?").run(input.sourceId);
-    deleteCodeAnalysis(db, input.sourceId);
     db.prepare(`
       INSERT INTO sources (id, path, kind, content_hash, size_bytes, modified_ms, indexed_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -567,7 +773,7 @@ function replaceSource(db: SqliteDatabase, input: {
       input.contentHash,
       input.sizeBytes,
       input.modifiedMs,
-      nowIso(),
+      input.indexedAt,
     );
     const insertChunk = db.prepare(
       "INSERT INTO chunks (id, source_id, source_path, content, start_line, end_line) VALUES (?, ?, ?, ?, ?, ?)",
@@ -580,6 +786,7 @@ function replaceSource(db: SqliteDatabase, input: {
       if (input.fullIndex) replaceItemNgrams(db, "chunk", id, `${input.relativePath}\n${chunk.content}`);
     }
     if (input.analysis) insertCodeAnalysis(db, input.sourceId, input.relativePath, input.analysis);
+    restore?.();
   });
   transaction.immediate();
 }
@@ -590,10 +797,11 @@ function replaceCodeAnalysis(
   sourcePath: string,
   info: { size: number; mtimeMs: number },
   analysis: CodeAnalysis | null,
+  removeItems: ReturnType<typeof replacementRemover>,
 ): void {
   db.transaction(() => {
     db.prepare("DELETE FROM metadata WHERE key = 'relation_targets_version'").run();
-    deleteCodeAnalysis(db, sourceId);
+    deleteCodeAnalysis(db, sourceId, removeItems);
     recordFileState(db, sourceId, info);
     if (analysis) insertCodeAnalysis(db, sourceId, sourcePath, analysis);
   }).immediate();
@@ -616,11 +824,8 @@ function contentVerificationDue(db: SqliteDatabase, now: string): boolean {
   }
 }
 
-function deleteCodeAnalysis(db: SqliteDatabase, sourceId: string): void {
-  for (const id of db.prepare("SELECT id FROM symbols WHERE source_id = ?").pluck().all(sourceId) as string[]) {
-    deleteItemNgrams(db, "symbol", id);
-  }
-  db.prepare("DELETE FROM symbols_fts WHERE symbol_id IN (SELECT id FROM symbols WHERE source_id = ?)").run(sourceId);
+function deleteCodeAnalysis(db: SqliteDatabase, sourceId: string, removeItems: ReturnType<typeof replacementRemover>): void {
+  removeItems("symbol", sourceId);
   db.prepare("DELETE FROM relations WHERE source_id = ?").run(sourceId);
   db.prepare("DELETE FROM symbols WHERE source_id = ?").run(sourceId);
 }
@@ -692,6 +897,92 @@ function chunkText(content: string): Array<{ content: string; startLine: number;
   return chunks;
 }
 
+interface WalkFile { absolutePath: string; relativePath: string }
+
+/** Null requests a regular walk. Only a missing leaf with intact parents implies a deletion. */
+async function resolveChanges(db: SqliteDatabase, root: string, matcher: Ignore, paths: Set<string>, signal?: AbortSignal) {
+  if (paths.size > 128) return null;
+  const files: WalkFile[] = [];
+  const parents = new Set<string>();
+  // All descendants sort between path + '/' and path + '0' in SQLite's binary order.
+  const subtree = db.prepare("SELECT path FROM sources WHERE path >= ? AND path < ? LIMIT 129").pluck();
+  const descendants = new Set<string>();
+  for (const relativePath of paths) {
+    throwIfCancelled(signal);
+    const parts = relativePath.split("/");
+    if (parts.some(part => !part || part === "." || part === "..") || /[\\:\0\uFFFD]/u.test(relativePath)
+        || PROJECT_IGNORE_FILES.includes(relativePath) || safeReportPath(relativePath) !== relativePath
+        || matcher.ignores(relativePath)) return null;
+    let directory = root;
+    for (const part of parts.slice(0, -1)) {
+      directory = join(directory, part);
+      if (parents.has(directory)) continue;
+      const info = await lstat(directory).catch(() => null);
+      if (!info?.isDirectory()) return null;
+      parents.add(directory);
+    }
+    const absolutePath = join(root, relativePath);
+    const indexed = subtree.all(relativePath + "/", relativePath + "0") as string[];
+    if (indexed.length > 128) return null;
+    try {
+      const info = await lstat(absolutePath);
+      if (!info.isFile() && !info.isDirectory()) return null;
+      // On case-insensitive filesystems both spellings of a rename may still resolve.
+      if ((process.platform === "win32" || process.platform === "darwin")
+          && !(await realpath(absolutePath)).replaceAll("\\", "/").endsWith("/" + relativePath)) return null;
+      if (info.isDirectory()) {
+        // Expand small directory notifications in the same bounded batch. Set
+        // iteration visits added children once, including nested directories.
+        if (matcher.ignores(relativePath + "/")) return null;
+        for (const path of indexed) descendants.add(path);
+        for (const child of await readdir(absolutePath, { withFileTypes: true, encoding: "buffer" })) {
+          if (!isUtf8(child.name)) return null;
+          const path = relativePath + "/" + child.name.toString("utf8");
+          if (child.isSymbolicLink() || matcher.ignores(child.isDirectory() ? path + "/" : path)) continue;
+          paths.add(path);
+          if (paths.size > 128) return null;
+        }
+      } else {
+        if (indexed.length) return null;
+        files.push({ absolutePath, relativePath });
+      }
+    } catch (error) {
+      if (indexed.length || (error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+    }
+  }
+  // A missing descendant may have moved outside the notified subtree.
+  for (const path of descendants) if (!paths.has(path)) return null;
+  return files;
+}
+
+async function* withMetadata(files: AsyncIterable<WalkFile> | WalkFile[], reusable?: ReadonlyMap<string, SourceRow>) {
+  const batch: WalkFile[] = [];
+  async function* flush() {
+    const results = await Promise.allSettled(batch.map(file => stat(file.absolutePath)));
+    let stale = false;
+    for (const [i, file] of batch.entries()) {
+      const result = results[i]!;
+      yield { ...file, metadata: async () => {
+        if (stale) return stat(file.absolutePath);
+        if (result.status === "rejected") throw result.reason;
+        return result.value;
+      }, invalidate: () => { stale = true; } };
+    }
+    batch.length = 0;
+  }
+  for await (const file of files) {
+    const skip = isSensitivePath(file.relativePath) || !isCandidateTextFile(file.relativePath);
+    if (skip || !reusable?.has(file.relativePath)) {
+      if (batch.length) yield* flush();
+      yield { ...file, metadata: skip ? null : () => stat(file.absolutePath), invalidate: undefined };
+      continue;
+    }
+    batch.push(file);
+    if (batch.length === STAT_BATCH_SIZE) yield* flush();
+  }
+  if (batch.length) yield* flush();
+}
+
 async function* walk(
   root: string,
   matcher: Ignore,
@@ -699,7 +990,7 @@ async function* walk(
   options: IndexOptions,
   unknown: UnreadableEntries,
   relativeDirectory = "",
-): AsyncGenerator<string> {
+): AsyncGenerator<WalkFile> {
   throwIfCancelled(options.signal);
   // Decode only lossless names. An invalid byte and a literal U+FFFD may
   // coexist in one directory, so looking for the replacement character fails.
@@ -725,7 +1016,7 @@ async function* walk(
     } else if (entry.isFile()) {
       result.visited += 1;
       if (result.visited % 100 === 0) await reportProgress(options, result, "walking", relativePath);
-      yield path;
+      if (!matcher.ignores(relativePath)) yield { absolutePath: path, relativePath };
     }
   }
 }

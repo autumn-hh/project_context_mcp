@@ -7,6 +7,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMcpServer } from "../src/mcp/server.js";
 import { ProjectContextApp, stopAllProjectWatches } from "../src/core/app.js";
 import { processFreshness } from "../src/shared/process-freshness.js";
+import { tryAcquireIndexLease, releaseIndexLease } from "../src/indexing/index-lease.js";
 
 describe("managed index readiness", () => {
   let root: string, path: string, id: string, app: ProjectContextApp;
@@ -43,6 +44,23 @@ describe("managed index readiness", () => {
     expect(verified.managedIndex?.metrics.contentVerification).toBe(true);
   });
 
+  it("auto reconnects after an interrupted scan and reconciles before reading", async () => {
+    expect((await app.prepareProject(id, "auto")).freshness).toBe("indexing");
+    await app.ensureProjectReady(id);
+    stopAllProjectWatches();
+    await writeFile(path, "reconnectkeyword");
+    const cancel = new AbortController();
+    await expect(app.index(id, { verifyContent: true, signal: cancel.signal,
+      onProgress: () => cancel.abort() })).rejects.toThrow(/cancelled/i);
+    await writeFile(path, "afterreconnectkeyword");
+    const index = vi.spyOn(ProjectContextApp.prototype, "index");
+    expect(await app.prepareProject(id, "auto")).toMatchObject({ freshness: "refreshing", managedIndex: null });
+    expect(index).not.toHaveBeenCalled();
+    await app.ensureProjectReady(id);
+    expect(index).toHaveBeenCalledTimes(1);
+    expect(app.search(id, "afterreconnectkeyword").length).toBeGreaterThan(0);
+  });
+
   it("fast requires a clean baseline, shares a queued refresh and waits on first search", async () => {
     expect((await app.prepareProject(id, "fast")).freshness).toBe("fresh");
     stopAllProjectWatches();
@@ -56,7 +74,7 @@ describe("managed index readiness", () => {
     expect(app.search(id, "fastkeyword").length).toBeGreaterThan(0);
   });
 
-  it("auto waits for an in-flight fast reconciliation without scanning twice", async () => {
+  it("auto shares an in-flight fast reconciliation without scanning twice", async () => {
     await app.prepareProject(id);
     stopAllProjectWatches();
     await writeFile(path, "sharedrefreshkeyword");
@@ -66,9 +84,23 @@ describe("managed index readiness", () => {
     expect(app.watchList()[0].indexing).toBe(true);
     const opened = await app.prepareProject(id, "auto");
     await running;
-    expect(opened).toMatchObject({ freshness: "tracked", managedIndex: null, watch: { pending: false } });
+    expect(opened).toMatchObject({ freshness: "refreshing", managedIndex: null, watch: { indexing: true } });
     expect(index).toHaveBeenCalledTimes(1);
     expect(app.search(id, "sharedrefreshkeyword").length).toBeGreaterThan(0);
+  });
+
+  it("flushes a watched edit before reads without treating a partial run as full coverage", async () => {
+    await writeFile(join(root, "project", "other.md"), "unrelatedkeyword");
+    await app.prepareProject(id);
+    const afterFull = new Date().toISOString();
+    const index = vi.spyOn(ProjectContextApp.prototype, "index");
+    await writeFile(path, "updatedkeyword");
+    await vi.waitFor(() => expect(app.watchList()[0]?.lastEventAt).toBeTruthy());
+    await app.ensureProjectReady(id);
+    expect(await index.mock.results[0]?.value).toMatchObject({ scanned: 1, metrics: { changedPaths: 1 } });
+    expect(app.search(id, "updatedkeyword").length).toBeGreaterThan(0);
+    expect(app.search(id, "unrelatedkeyword").length).toBeGreaterThan(0);
+    expect(await app.indexedSince(id, afterFull)).toBe(false);
   });
 
   it("verifies replaced content with identical size and mtime", async () => {
@@ -102,7 +134,8 @@ describe("managed index readiness", () => {
     try {
       const open = async (mode?: string) => (await client.callTool({ name: "project_open",
         arguments: { root: join(root, "project"), mode } })).structuredContent?.result;
-      expect(await open()).toMatchObject({ freshness: "fresh", id });
+      expect(await open()).toMatchObject({ freshness: "indexing", id });
+      await app.ensureProjectReady(id);
       expect(await open("auto")).toMatchObject({ freshness: "tracked" });
       expect(await open("verify")).toMatchObject({ managedIndex: { metrics: { contentVerification: true } } });
       stopAllProjectWatches();
@@ -118,6 +151,48 @@ describe("managed index readiness", () => {
       await server.close();
     }
   });
+
+  it("reads live files during a foreign lease and recovers after the owner finishes", async () => {
+    const db = app.projects.projectDatabase(id);
+    const client = new Client({name:'cold',version:'1'});
+    const server = createMcpServer();
+    const [a,b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a),client.connect(b)]);
+    const call = async (name:string,args:Record<string,unknown>) => {
+      const r = await client.callTool({name,arguments:args});
+      expect(r.isError).toBeFalsy();
+      return r.structuredContent?.result;
+    };
+    try {
+      expect(tryAcquireIndexLease(db,'foreign','other').acquired).toBe(true);
+      const controller = new AbortController();
+      expect(await app.prepareProject(id,'auto',{signal:controller.signal})).toMatchObject({freshness:'indexing'});
+      controller.abort();
+      expect(await call('project_open',{root:join(root,'project')})).toMatchObject({freshness:'indexing'});
+      const query = 'freshduringbuild';
+      await writeFile(path,query);
+      const args = {projectId:id,query};
+      const [compact,full,search,find] = await Promise.all([
+        call('project_context',{projectId:id,task:query,format:'compact',budgetTokens:500}),
+        call('project_context',{projectId:id,task:query}),call('project_search',args),call('project_find_files',args),
+      ]);
+      expect(compact).toMatchObject({warningCount:1,files:[{partial:true,excerpt:{content:query}}]});
+      expect(full).toMatchObject({relevant:[{content:query,status:'partial'}]});
+      expect(search).toMatchObject([{content:query,status:'partial'}]);
+      expect(find).toMatchObject({partial:true,files:[{path:'README.md'}]});
+      expect(app.watchList()[0]?.indexing).toBe(true);
+      releaseIndexLease(db,'other');
+      await app.ensureProjectReady(id);
+      expect(await call('project_search',args)).toMatchObject([expect.objectContaining({source:'README.md'})]);
+      expect(db.prepare("SELECT count(*) FROM index_runs WHERE status='failed'").pluck().get()).toBe(0);
+    } finally {
+      releaseIndexLease(db,'other');
+      await app.watchFlush(id);
+      db.close();
+      await client.close();
+      await server.close();
+    }
+  }, 15000);
 
   it("honors manual stop, archival and an outdated process", async () => {
     app.watchStart(id, 100, false);

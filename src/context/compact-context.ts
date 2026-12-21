@@ -1,4 +1,5 @@
 import { attachExcerpts, batchExcerpts } from './batch-excerpts.js';
+import { rankGoals } from './multi-goal.js';
 import { createHash } from 'node:crypto';
 import { sessionLimit, type WindowSample } from './session-window.js';
 import { historyBoost } from '../monitor/history.js';
@@ -10,13 +11,15 @@ import { loadGlobalConfig } from '../config/paths.js';
 import { authorizeExistingPath } from '../security/path-policy.js';
 import { semanticCodeHits } from '../search/embeddings.js';
 import { analyzeQuery } from '../search/query-analyzer.js';
-import { taskOverlap, taskTokens } from '../shared/task-relevance.js';
+import { mentionedTaskIds, taskOverlap, taskTokens } from '../shared/task-relevance.js';
 import type { SqliteDatabase } from '../storage/database.js';
 import { collectProjectContext, estimateTokens } from './context-service.js';
+import { partialFiles, partialWarning, retrievalReady } from './retrieval-readiness.js';
 
 export const intents = ['auto','locate','modify','debug','impact','develop','explain','resume','release'] as const;
 const release = /上线|部署|发布|回滚|迁移|\b(?:deploy(?:ment)?|release|rollback|migrat(?:e|ion))\b/iu;
-const resume = /继续|恢复任务|复盘|task_[a-z0-9]+|\b(?:resume|continue|recap)\b/iu;
+const resume = /继续|恢复任务|复盘|\b(?:resume|continue|recap)\b/iu;
+const genericResume = /^(?:继续(?:推进|昨天的任务|任务)?|恢复(?:任务)?|resume|continue)(?:一下)?[。！!]?$/iu;
 const preview = (s: string) => s.length > 180 ? s.slice(0,179) + '…' : s;
 
 // A release keyword alone can match every module's deployment directory.
@@ -40,9 +43,8 @@ function rankReleaseFiles(files: ReturnType<typeof collectProjectContext>['files
 type Item = { projectId: string; [key: string]: unknown };
 type Group = Record<'files'|'warnings'|'evidence', Item[]> & { notes?: Set<Item>; excerpts?: ReturnType<typeof batchExcerpts>; rules?: Set<Item> };
 
-function completedEvidence(db: SqliteDatabase, projectId: string, task: string, terms: string[], intent: string) {
+function completedEvidence(db: SqliteDatabase, projectId: string, ids: string[], terms: string[], intent: string) {
   if (intent !== 'resume' && intent !== 'release') return [];
-  const ids = [...new Set(task.match(/task_[a-z0-9]+/giu) ?? [])].slice(0, 8);
   // Fetch only goals for ranking. Read summaries for selected records only.
   const query = "SELECT id, goal FROM tasks WHERE status = 'completed' ";
   const rows = (ids.length
@@ -57,11 +59,15 @@ function completedEvidence(db: SqliteDatabase, projectId: string, task: string, 
     .map(({id,goal}) => ({ projectId, kind:'completed', id, goal:preview(goal), summary:preview(String(summary.get(id) ?? '')) }));
 }
 
+export type Experiment = 'A'|'B'|'C'|'D';
 export async function compactContext(app: ProjectContextApp, ids: string[], task: string, requestedTokens: number | undefined,
-  mode: typeof intents[number], recent: Map<string, number>, usage?: WindowSample, bookmark?: string) {
+  mode: typeof intents[number], recent: Map<string, number>, usage?: WindowSample, bookmark?: string,
+    versions?: Map<object,string>, experiment: Experiment = 'A', stats?: {checked:number; rejected:number}) {
   const start = performance.now();
   const detected = analyzeQuery(task).intent;
-  const intent = mode !== 'auto' ? mode : resume.test(task) ? 'resume'
+  const explicit = mentionedTaskIds(task).slice(0,8);
+  const generic = genericResume.test(task.trim()) && (mode === 'auto' || mode === 'resume');
+  const intent = mode !== 'auto' ? mode : generic || explicit.length || resume.test(task) ? 'resume'
     : detected === 'debug' || detected === 'impact' ? detected : release.test(task) ? 'release' : detected;
   const projects = [...new Set(ids)].map(id => app.projects.get(id));
   const { allowedProjectRoots, storageRoot } = await loadGlobalConfig();
@@ -72,25 +78,34 @@ export async function compactContext(app: ProjectContextApp, ids: string[], task
   const terms = taskTokens(task).filter(term => !release.test(term) && !resume.test(term));
   const seen = new Set<string>();
   const groups: Group[] = [];
+  const anchors = new Map<Item, number[]>();
   for (const project of projects) {
     const projectId = project.id;
-    const watch = await app.ensureProjectReady(projectId);
-    markStage('ready');
+    const watch = await retrievalReady(app, projectId, Math.max(0,1500 - (performance.now()-start)));
+    if (watch === undefined) {
+      const live = await partialFiles(app,projectId,task,12);
+      groups.push({
+        files: live.map(({path,line,excerpt}) => ({projectId,path,line,partial:true,
+          excerpt:{startLine:line,endLine:line,content:excerpt}})),
+        warnings: [{projectId,message:partialWarning}], evidence: [],
+      });
+      continue;
+    }
     const semantic = await semanticCodeHits(app, projectId, task);
     markStage('semantic');
     const db = app.projects.projectDatabase(projectId);
     try {
-      const { context: c, files } = collectProjectContext(db, project, task, requestedTokens,
+      const { context: c, files: baseline } = collectProjectContext(db, project, task, requestedTokens,
         app.userMemoryService.applicable(project, task), semantic);
+      const files = experiment === 'C' && intent !== 'release' && intent !== 'resume'
+        ? rankGoals(db,project.rootPath,task,baseline) : baseline;
       if (!watch || watch.lastError) c.warnings.unshift('Tracking unavailable or degraded. Verify index freshness with project_open.');
-      if (intent === 'release') rankReleaseFiles(files,task);
-      const history = completedEvidence(db, projectId, task, terms, intent);
-      const explicit = task.match(/task_[a-z0-9]+/giu)?.slice(0,8);
-      const generic = intent === 'resume' && /^(?:继续|恢复|继续昨天的任务|继续任务|恢复任务|resume|continue)(?:一下)?[。！!]?$/iu.test(task.trim());
-      const selected = explicit ?? (generic && projectId === ids[0] && bookmark ? [bookmark] : []);
+      if (intent === 'release' && !files.some(f => f.reasons.some(r => r.startsWith('分项覆盖 ')))) rankReleaseFiles(files,task);
+      const history = completedEvidence(db, projectId, explicit, terms, intent);
+      const selected = generic && projectId === ids[0] && bookmark ? [bookmark] : explicit;
       const eligible = (id:string) => db.prepare("SELECT 1 FROM tasks WHERE id=? AND status='in_progress' AND json_extract(checkpoint_json,'$.stage') IN ('executing','acceptance')").get(id);
       let tasks = selected.filter(eligible).map(id=>getTask(db,id));
-      if (!tasks.length && !explicit) {
+      if (!tasks.length && !explicit.length) {
         tasks = generic ? (db.prepare("SELECT id FROM tasks WHERE status='in_progress' AND json_extract(checkpoint_json,'$.stage') IN ('executing','acceptance') ORDER BY updated_at DESC,id LIMIT 3").pluck().all() as string[]).map(id=>getTask(db,id))
           : c.activeTasks.filter(t => taskOverlap(terms,t.goal) > 0 && (intent !== 'resume' || eligible(t.id)));
       }
@@ -107,12 +122,32 @@ export async function compactContext(app: ProjectContextApp, ids: string[], task
         .map(m => ({projectId, kind:m.type, id:m.id, preview:preview(m.content)}));
       const notes = [...c.decisions,...c.lessons,...c.relevant.filter(h => h.kind === 'memory')]
         .map(m => ({projectId, kind:'type' in m ? m.type : m.memoryType, id:m.id, preview:preview(m.content)}));
+      const ranked = files.map(f => ({projectId, path:f.path, line:f.hits[0]?.startLine ?? null}));
+      if (requestedTokens === undefined && !['resume','release'].includes(intent)) {
+        for (const [index,item] of ranked.slice(0,3).entries()) {
+          if (!item.line) continue;
+          const lines = [item.line];
+          for (const {startLine} of files[index]!.hits.slice(1,8)) {
+            // Nearby hits normally fit in the same short read.
+            if (startLine && startLine > 0 && lines.every(n => Math.abs(n-startLine) >= 24)) lines.push(startLine);
+            if (lines.length === 3) break;
+          }
+          if (lines.length > 1) anchors.set(item,lines.slice(1));
+        }
+      }
+      if (versions) {
+        const source = db.prepare('SELECT content_hash FROM sources WHERE path=?');
+        for (const item of ranked.slice(0,128)) {
+          const row = source.get(item.path) as {content_hash:string} | undefined;
+          if (row) versions.set(item,row.content_hash);
+        }
+      }
       groups.push({
         ...(requestedTokens === undefined && !c.warnings.length && (!usage || usage.usedTokens <= usage.windowTokens*.8)
-          ? {excerpts:batchExcerpts(db,files,intent)} : {}),
+          ? {excerpts:batchExcerpts(db,files,intent,project.rootPath,stats)} : {}),
         rules: new Set(rules),
         notes: new Set(notes),
-        files: files.map(f => ({projectId, path:f.path, line:f.hits[0]?.startLine ?? null})),
+        files: ranked,
         warnings: c.warnings.map(message => ({projectId,message:preview(message)})),
         evidence: intent === 'resume' ? [...rules.slice(0,2),...active,...history,...rules.slice(2),...notes,...relations] : [...rules.slice(0,2), ...history, ...rules.slice(2),
           ...(intent === 'impact' || intent === 'debug' ? [...relations,...active,...notes] : [...active,...notes,...relations])],
@@ -127,9 +162,10 @@ export async function compactContext(app: ProjectContextApp, ids: string[], task
   if (recent.size > 128) recent.delete(recent.keys().next().value!);
   const boost = requestedTokens === undefined && projects.length === 1 && usage && usage.usedTokens <= usage.windowTokens*.6
     && usage.windowTokens-usage.usedTokens >= 6500 + Math.min(2048,Math.ceil(usage.windowTokens*.05))
-    ? historyBoost(storageRoot,projects[0]!.id,intent) : 0;
+    ? Math.min(historyBoost(storageRoot,projects[0]!.id,intent),
+      usage.windowTokens-usage.usedTokens >= 7000 + Math.min(2048,Math.ceil(usage.windowTokens*.05)) ? 1000 : 500) : 0;
   markStage('history');
-  const result = packCompact(groups, projects.map(p=>p.id), intent, requestedTokens, calls, start, usage, boost);
+  const result = packCompact(groups, projects.map(p=>p.id), intent, requestedTokens, calls, start, usage, boost, anchors, experiment);
   markStage('pack');
   return result;
 }
@@ -137,15 +173,14 @@ export async function compactContext(app: ProjectContextApp, ids: string[], task
 // Keep the first edge in its original shape. Additional [target, line] pairs
 // inherit only projectId, source, from and type from that edge.
 export function packCompact(groups: Group[], projects: string[], intent: string, explicitTokens?: number,
-  calls = 1, start = performance.now(), usage?: WindowSample, boost = 0) {
+  calls = 1, start = performance.now(), usage?: WindowSample, boost = 0, anchors?: Map<Item,number[]>, experiment: Experiment = 'A') {
   const automatic = explicitTokens === undefined;
   // Single-project ceilings depend on intent. Only repositories with hits add headroom.
   const base = intent === 'locate' ? 3000 : ['explain','modify','develop'].includes(intent) ? 4500 : 6000;
   const sources = groups.filter(g => g.files.length || g.evidence.length || g.warnings.length).length;
-  const original = Math.min(10000, base + boost + 1500 * Math.max(0, sources-1));
-  const session = automatic && usage ? sessionLimit(usage, original) : undefined;
-  const ceiling = explicitTokens ?? session?.adjustedLimit ?? original;
-  const recovery = session && (session.remainingTokens < session.windowTokens * .05 || ceiling < 500);
+  const original = Math.min(10000, base + boost + (experiment === 'B' ? 1000 : 0) + 1500 * Math.max(0, sources-1));
+  const initial = automatic && usage ? sessionLimit(usage, original) : undefined;
+  const recovery = initial && (initial.remainingTokens < initial.windowTokens * .05 || initial.adjustedLimit < 500);
   type Field = 'files'|'warnings'|'evidence';
   const count = (field: Field) => groups.reduce((n,g) => n + g[field].length, 0);
   const candidates = count('files') + count('warnings') + count('evidence');
@@ -156,10 +191,19 @@ export function packCompact(groups: Group[], projects: string[], intent: string,
     : 'Read listed files at indicated lines';
   const isRule = (g: Group, e: Item) => g.rules?.has(e) || e.kind === 'constraint' || e.kind === 'preference';
   const rules = groups.flatMap(g => g.evidence.filter(e => isRule(g,e)));
-  function pack(groupEdges: boolean, limit: number) {
+  // Preserve the top hit's direct edges for debugging, and task state for resumes.
+  const priority = new Set<Item>();
+  for (const g of groups) for (const item of g.evidence) {
+    if (isRule(g,item)) continue;
+    if ((intent === 'debug' || intent === 'impact') && item.kind === 'relation' && g.files.length && item.source === g.files[0]?.path
+      || (intent === 'resume' || intent === 'release') && (item.kind === 'active' || item.kind === 'completed')) priority.add(item);
+  }
+  function pack(groupEdges: boolean, limit: number, session = initial) {
+    const ceiling = explicitTokens ?? session?.adjustedLimit ?? original;
     const omitted = {files:count('files'), warnings:count('warnings'), evidence:count('evidence')};
     const requestedTokens = explicitTokens ?? Math.min(1000,ceiling);
     const budget = {requestedTokens, usedTokens:requestedTokens, truncated:false, omitted, shortened:0,
+      ...(ceiling > original && automatic ? {priorityBoost:ceiling-original} : {}),
       ...(automatic ? {automatic:true} : {}), ...(boost ? {historyBoost:boost} : {}), ...(session ? {session} : {})};
     const metrics = {calls, elapsedMs:0, candidates, returned:0};
     const result = {files:[] as Item[], warningCount:omitted.warnings, warnings:[] as Item[],
@@ -178,6 +222,7 @@ export function packCompact(groups: Group[], projects: string[], intent: string,
       return true;
     }
     const edges = new Map<string, Item>();
+    let priorityMisses = priority.size;
     function add(field: Field, item: Item, note: boolean) {
       const key = groupEdges && item.kind === 'relation'
         ? JSON.stringify([item.projectId,item.source,item.from,item.type]) : undefined;
@@ -206,12 +251,14 @@ export function packCompact(groups: Group[], projects: string[], intent: string,
         remaining -= cost;
       }
       omitted[field]--;
+      if (priority.has(item)) priorityMisses--;
       metrics.returned++;
     }
-    function include(field: Field, from = 0, end = Math.max(...groups.map(g=>g[field].length)), onlyRules?: boolean) {
+    function include(field: Field, from = 0, end = Math.max(...groups.map(g=>g[field].length)),
+      accept?: (group:Group, item:Item) => boolean) {
       for (let i=from;i<end;i++) for (const group of groups) {
         const item = group[field][i];
-        if (item && (onlyRules === undefined || isRule(group,item) === onlyRules)) add(field,item,group.notes?.has(item) ?? false);
+        if (item && (!accept || accept(group,item))) add(field,item,group.notes?.has(item) ?? false);
       }
     }
     if (recovery) {
@@ -235,34 +282,65 @@ export function packCompact(groups: Group[], projects: string[], intent: string,
     include('files',0,1);
     if (!recovery) {
       include('warnings');
-      include('evidence',0,3);
-      // Keep additional constraints ahead of secondary paths, round-robin across projects.
-      include('evidence',3,undefined,true);
+      include('evidence',0,undefined,isRule);
+      if (priority.size) include('evidence',0,undefined,(_,item)=>priority.has(item));
+      const ordinary = (g:Group,e:Item) => !isRule(g,e) && !priority.has(e);
+      include('evidence',0,3,ordinary);
       include('files',1);
-      include('evidence',3,undefined,false);
+      include('evidence',3,undefined,ordinary);
       if (!result.files.length && intent !== 'resume' && intent !== 'release') {
         result.next = intent === 'debug' ? 'project_search with error symbol' : 'project_find_files';
+      } else if (intent !== 'resume' && intent !== 'release' && !result.warningCount) {
+        const editing = ['modify','develop','impact'].includes(intent);
+        if (omitted.files) result.next = editing ? 'Use project_find_files and check callers and tests' : 'project_find_files for missing paths';
+        else if (omitted.evidence || budget.shortened) result.next = editing ? 'Use project_search and check callers and tests' : 'project_search for missing excerpts';
+        else if (calls > 1 && (intent === 'locate' || intent === 'explain')) result.next = 'Read hits before another lookup';
       }
       if (omitted.warnings || rules.some(e => !result.evidence.includes(e))) result.next = 'Narrow scope to review safeguards';
     }
     budget.truncated = metrics.returned < candidates;
 
-    return result;
+    const omittedRules = rules.filter(e => !result.evidence.includes(e)).length;
+    return {result, omittedRules, priorityMisses};
   }
-  let best = pack(automatic,180);
+  let packed = pack(automatic,180);
+  // Retry only in memory, only when extra room actually recovers high-value evidence.
+  if (initial && usage && projects.length === 1 && initial.remainingTokens >= initial.windowTokens * .4
+      && (packed.omittedRules || packed.result.budget.omitted.warnings || packed.priorityMisses)) {
+    const expanded = sessionLimit(usage, Math.min(10000,original+1000));
+    if (expanded.adjustedLimit > original) {
+      const retry = pack(true,180,expanded);
+      const misses = (p:typeof packed) => p.omittedRules + p.result.budget.omitted.warnings + p.priorityMisses;
+      if (misses(retry) < misses(packed) && retry.omittedRules <= packed.omittedRules
+          && retry.result.warnings.length >= packed.result.warnings.length) packed = retry;
+    }
+  }
+  let best = packed.result;
+  const session = best.budget.session;
+  const ceiling = explicitTokens ?? session?.adjustedLimit ?? original;
   for (const limit of recovery ? [] : automatic ? [100,64,40] : [180,100,64,40]) {
     if (!best.budget.truncated) break;
     if (limit < 180 && !groups.some(g => g.evidence.some(e => g.notes?.has(e)
         && !isRule(g,e) && typeof e.preview === 'string' && e.preview.length > limit))) continue;
-    const attempt = pack(true,limit);
+    const attempt = pack(true,limit,session).result;
     if (attempt.files.length >= best.files.length && attempt.warnings.length >= best.warnings.length
         && attempt.metrics.returned > best.metrics.returned) best = attempt;
   }
 
-  recordBudget(explicitTokens ?? original, ceiling, rules.filter(e => !best.evidence.includes(e)).length, !!recovery);
+  recordBudget(explicitTokens ?? session?.originalLimit ?? original, ceiling, rules.filter(e => !best.evidence.includes(e)).length, !!recovery);
   const size = () => estimateTokens(JSON.stringify(best));
+  // Spend only unused space after packing. Preserve object identity for FileReuse.
+  if (automatic && anchors?.size && !recovery && !best.warningCount) {
+    for (const file of best.files) {
+      const lines = anchors.get(file);
+      if (!lines) continue;
+      file.alsoLines = lines;
+      if (size() > best.budget.requestedTokens) delete file.alsoLines;
+    }
+  }
   best.metrics.elapsedMs = Math.round(performance.now()-start);
-  if (automatic && !recovery && !best.warningCount && !best.budget.truncated && !best.budget.shortened) {
+  if (automatic && !recovery && !best.warningCount &&
+      (experiment === 'D' || (!best.budget.truncated && !best.budget.shortened))) {
     attachExcerpts(best.files,intent,file => groups[projects.indexOf(file.projectId)]?.excerpts?.get(String(file.path)),
       best.budget,ceiling,size);
   }

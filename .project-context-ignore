@@ -1,0 +1,2 @@
+# Keep synthetic benchmark prompts out of this repository's own retrieval results.
+/src/evaluation/retrieval-fixtures.ts

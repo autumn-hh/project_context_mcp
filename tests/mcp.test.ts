@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFile } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -8,8 +8,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createMcpServer } from "../src/mcp/server.js";
+import { createCompactReader } from '../src/mcp/compact-client.js';
 import { startUiServer } from "../src/ui/server.js";
 import { measureCall } from "../src/monitor/capture.js";
+import { readCalls } from "../src/monitor/store.js";
 import { estimateTokens } from '../src/context/context-service.js';
 import { readRecovery } from '../src/context/window-watch.js';
 import { ProjectContextApp } from "../src/core/app.js";
@@ -65,7 +67,10 @@ describe("Project Context MCP", () => {
       expect(new URL(ui.launchUrl).searchParams.get('view')).toBe('monitor');
       process.env.PROJECT_CONTEXT_MONITOR = '1';
       await Promise.all([server.connect(b), client.connect(a)]);
-      const projectId = object(await call(client, 'project_open', { root: projectRoot })).id;
+      const projectId = object(await call(client, 'project_open', { root: projectRoot, mode:'fresh' })).id;
+      const stages = readCalls(join(tempRoot, 'memory'), 0).find(e => e.tool === 'project_open')?.trace?.stages;
+      expect(stages).toMatchObject({lease:expect.any(Number),scan:expect.any(Number),
+        finalize:expect.any(Number),vcs:expect.any(Number),serialize:expect.any(Number)});
       const query = 'privatequerymarkertest';
       for (let i = 0; i < 2; i++) await call(client, 'project_search', { projectId, query });
       const compact = object(await call(client, 'project_context', { projectId, task: query, format: 'compact' }));
@@ -87,6 +92,25 @@ describe("Project Context MCP", () => {
       expect(JSON.stringify(report)).not.toMatch(/privatequerymarkertest|fingerprint|README/);
       expect((await (await read('?hours=1&projectId=' + projectId)).json()).summary.calls).toBe(5);
       expect((await read('?hours=2')).status).toBe(400);
+      const details = (options: object, authenticated = true) => fetch(url+'/details', {
+        method:'POST', headers:authenticated ? {...headers,cookie} : headers, body:JSON.stringify({projectId,...options}),
+      });
+      expect((await details({enabled:true},false)).status).toBe(401);
+      expect((await details({id:'bad'})).status).toBe(400);
+      process.env.PROJECT_CONTEXT_MONITOR = '1';
+      expect((await (await details({enabled:true})).json()).expires).toBeGreaterThan(Date.now());
+      const actual = await call(client,'project_context',{projectId,task:query,format:'compact'});
+      const updated = await (await read()).json();
+      expect(JSON.stringify(updated)).not.toContain(query);
+      const id = updated.recent.find((row:{detailId?:string})=>row.detailId)?.detailId;
+      expect(id).toBeTruthy();
+      const captured = await (await details({id})).json();
+      expect(captured.detail.snapshot.result).toEqual(actual);
+      expect(captured.detail.snapshot.request.task).toBe(query);
+      expect(await (await details({enabled:false,id})).json()).toEqual({expires:null,detail:null});
+      process.env.CODEX_HOME = tempRoot;
+      expect((await read('/usage?hours=2')).status).toBe(400);
+      expect(await (await read('/usage?hours=1&projectId=' + projectId)).json()).toMatchObject({total:{turns:0,cost:null}});
     } finally {
       if (previous === undefined) delete process.env.PROJECT_CONTEXT_MONITOR;
       else process.env.PROJECT_CONTEXT_MONITOR = previous;
@@ -122,7 +146,57 @@ describe("Project Context MCP", () => {
         return array(object(r.structuredContent?.result).evidence).map(object).filter(x=>x.kind==='active').map(x=>x.id);
       };
       expect(await recover('继续')).toEqual([first]);
+      expect(await recover('继续推进')).toEqual([first]);
       expect(await recover('继续 '+other)).toEqual([other]);
+    } finally { await client.close(); await server.close(); }
+  });
+
+  it('reuses ranked files only with a retained baseline and refreshes edits at the same line', async () => {
+    const server = createMcpServer();
+    const client = new Client({name:'reuse-test',version:'1'});
+    const [a,b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(b),client.connect(a)]);
+    try {
+      for (let i=0;i<6;i++) await writeFile(join(projectRoot,'billing'+i+'.md'),'# billing ledger');
+      const projectId = object(await call(client,'project_open',{root:projectRoot})).id;
+      const args = {projectId,task:'billing ledger',format:'compact',budgetTokens:2000};
+      const read = async (reuse:string,threadId='one') => {
+        const response = await client.callTool({name:'project_context',arguments:{...args,reuse},_meta:{threadId}});
+        const result = object(response.structuredContent?.result);
+        expect(object(result.budget).usedTokens).toBe(estimateTokens(JSON.stringify(result)));
+        return result;
+      };
+      const first = await read('start');
+      const id = String(object(first.reuse).id);
+      const same = await read(id);
+      expect(same.files).toEqual([]);
+      expect(object(same.reuse).order).toEqual(array(first.files).map((_,i)=>i+1));
+      expect(same.warnings).toEqual(first.warnings);
+      expect(same.evidence).toEqual(first.evidence);
+      expect(object(same.budget).usedTokens).toBeLessThan(Number(object(first.budget).usedTokens));
+      expect((await read(id,'two')).files).toEqual(first.files);
+      expect((await read('missing')).files).toEqual(first.files);
+      await writeFile(join(projectRoot,'billing1.md'),'# billing ledger updated');
+      await call(client,'project_index',{projectId});
+      const edited = await read(String(object(same.reuse).id));
+      expect(edited.files).toEqual([expect.objectContaining({path:'billing1.md'})]);
+      const rebuilt = array(object(edited.reuse).order).map(n=>Number(n)>0 ? array(first.files)[Number(n)-1] : array(edited.files)[-Number(n)-1]);
+      const plain = object(await call(client,'project_context',args));
+      expect(plain.reuse).toBeUndefined();
+      expect(rebuilt).toEqual(plain.files);
+      const reader = createCompactReader(client);
+      const query = {...args,projectId:String(projectId)};
+      const initial = await reader(query);
+      initial.files.length = 0;
+      const repeat = await reader(query);
+      expect(repeat.files).toEqual(plain.files);
+      expect(object(repeat.budget).usedTokens).toBeLessThan(Number(object(initial.budget).usedTokens));
+      expect((await reader({...query,task:'unmatchedxyz'})).files).not.toEqual(plain.files);
+      if (process.env.PROJECT_CONTEXT_MONITOR !== '0') {
+        const events = readCalls(join(tempRoot,'memory'),0).filter(e=>e.tool==='project_context');
+        expect(events.some(e=>(e.trace?.reuseSavedTokens ?? 0)<0)).toBe(true);
+        expect(events.some(e=>e.trace?.reuseFiles===repeat.files.length && (e.trace?.reuseSavedTokens ?? 0)>0)).toBe(true);
+      }
     } finally { await client.close(); await server.close(); }
   });
 
@@ -147,6 +221,10 @@ describe("Project Context MCP", () => {
       await call(client,'task_checkpoint',{projectId,taskId,summary:'locker rollout',next:[],
         acceptance:[{criterion:'backup',status:'passed',evidence:'verified'}]});
       await call(client,'task_complete',{projectId,taskId});
+      if (process.env.PROJECT_CONTEXT_MONITOR !== '0') {
+        const event = readCalls(join(tempRoot, 'memory'), 0).find(e => e.tool === 'task_complete');
+        expect(event?.trace?.stages).toMatchObject({flush:expect.any(Number),finish:expect.any(Number),serialize:expect.any(Number)});
+      }
       const args = {projectId, task, relatedProjectIds:ids, budgetTokens:1200};
       const result = object(await call(client,'project_context',args));
       expect(object(result.budget).requestedTokens).toBe(1200);
@@ -183,13 +261,16 @@ describe("Project Context MCP", () => {
       expect(low.structuredContent?.result).toMatchObject({budget:{requestedTokens:500,
         session:{source:'client',remainingTokens:3000,adjustedLimit:500}}});
       expect(automatic.session).toBeUndefined();
-      const first = object(await call(client,'task_start',{projectId,goal:'Restore previous progress'}));
+      const first = object(await call(client,'task_start',{projectId,goal:'Restore previous progress on task_query'}));
       await call(client,'task_checkpoint',{projectId,taskId:first.id,summary:'Saved progress',next:['Verify build']});
       await call(client,'task_start',{projectId,goal:'Other active work'});
       const resumeTask = async (task:string) => array(object(await call(client,'project_context',{
         projectId,task,format:'compact',
       })).evidence).map(object).filter(e=>e.kind==='active');
       expect(await resumeTask('继续昨天的任务')).toContainEqual(expect.objectContaining({id:first.id,next:['Verify build']}));
+      const lookup = object(await call(client,'project_context',{projectId,task:'查看 task_query 的实现',format:'compact'}));
+      expect(lookup.intent).not.toBe('resume');
+      expect(await resumeTask('继续 task_query 优化')).toEqual([expect.objectContaining({id:first.id,next:['Verify build']})]);
       expect(await resumeTask('继续 '+first.id)).toEqual([expect.objectContaining({id:first.id,summary:'Saved progress'})]);
       await call(client,'task_cancel',{projectId,taskId:first.id});
       expect(await resumeTask('继续 '+first.id)).toEqual([]);
@@ -233,7 +314,7 @@ describe("Project Context MCP", () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
       const tools = await client.listTools();
-      expect(tools.tools).toHaveLength(51);
+      expect(tools.tools).toHaveLength(52);
       for (const path of ['README.md', 'README.en.md', 'docs/project-introduction.md']) {
         const readme = await readFile(path, 'utf8');
         const heading = /^## MCP (?:工具|Tools).*$/m.exec(readme);
@@ -250,7 +331,7 @@ describe("Project Context MCP", () => {
 
       await call(client, "storage_status", {});
       let sawManagedIndexProgress = false;
-      const openResult = await client.callTool({ name: "project_open", arguments: { root: projectRoot } }, undefined, {
+      const openResult = await client.callTool({ name: "project_open", arguments: { root: projectRoot, mode:'fresh' } }, undefined, {
         onprogress: () => {
           sawManagedIndexProgress = true;
         },
@@ -293,10 +374,16 @@ describe("Project Context MCP", () => {
       await call(client, "project_search", { projectId, query: "memory local" });
       await call(client, "project_context", { projectId, task: "review local memory", budgetTokens: 1_000 });
 
-      const remembered = await call(client, "memory_remember", {
+      const event = {
         projectId, type: "decision", title: "Local memory", content: "Memory stays local.", sourceKind: "user",
-      });
+        externalEventId: 'delivery-1',
+      };
+      const remembered = await call(client, "memory_remember", event);
       const memoryId = object(remembered).id as string;
+      expect(object(await call(client, 'memory_remember', event)).id).toBe(memoryId);
+      expect(await call(client, 'memory_lookup', {projectId, sourceKind:'user', externalEventId:'delivery-1'}))
+        .toMatchObject({found:true, complete:true, memoryId});
+      expect((await client.callTool({name:'memory_remember', arguments:{...event, content:'Changed'}})).isError).toBe(true);
       await call(client, "memory_list", { projectId, status: "active" });
       await call(client, "memory_update_status", { projectId, memoryId, status: "stale" });
       const userMemory = await call(client, "user_memory_remember", {
@@ -308,6 +395,7 @@ describe("Project Context MCP", () => {
         memoryId: object(userMemory).id, status: "superseded",
       });
       const candidates = array(await call(client, "memory_candidates", { projectId }));
+      expect(await call(client, 'memory_candidates', { projectId, offset: 1, limit: 1 })).toEqual(candidates.slice(1, 2));
       await call(client, "memory_candidate_accept", { projectId, candidateId: object(candidates[0]).id });
       await call(client, "memory_candidate_reject", { projectId, candidateId: object(candidates[1]).id });
 
@@ -433,7 +521,7 @@ describe("Project Context MCP", () => {
     const client = new Client({ name: "stdio-test", version: "1.0.0" });
     try {
       await client.connect(transport);
-      expect((await client.listTools()).tools).toHaveLength(51);
+      expect((await client.listTools()).tools).toHaveLength(52);
       const status = await client.callTool({ name: "storage_status", arguments: {} });
       expect(status.structuredContent).toMatchObject({ result: { configured: true } });
     } finally {
@@ -472,7 +560,7 @@ describe("Project Context MCP", () => {
     try {
       await client.connect(transport);
       const names = (await client.listTools()).tools.map(tool => tool.name);
-      expect(names).toHaveLength(59);
+      expect(names).toHaveLength(60);
       expect(names).toEqual(expect.arrayContaining(["task_instruction_claim", "task_instruction_resolve", "project_watch_start",
         "project_watch_stop", "project_watch_list", "project_unarchive", "sync_push", "sync_pull", "task_instruction", "sync_transfer"]));
     } finally { await client.close(); }
@@ -551,6 +639,42 @@ describe("Project Context MCP", () => {
       const largeText = largeResult.content?.[0]?.type === "text" ? largeResult.content[0].text : "";
       expect(largeText).toContain("structuredContentAvailable");
       expect(largeText.length).toBeLessThanOrEqual(500);
+      const budget = object(object(largeResult.structuredContent?.result).budget);
+      expect(JSON.parse(largeText)).toMatchObject({
+        requestedTokens: 8_000, usedTokens: budget.usedTokens, truncated: budget.truncated,
+        warnings: expect.any(Number), structuredContentAvailable: true,
+      });
+      expect(largeText).not.toContain('Large context fixture');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('keeps compact previews readable without duplicating code excerpts', async () => {
+    const server = createMcpServer();
+    const client = new Client({name: 'preview-test', version: '1'});
+    const [a,b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(b), client.connect(a)]);
+    try {
+      for (let i = 0; i < 10; i++) {
+        await writeFile(join(projectRoot, 'ledger' + i + '.ts'),
+          'export function billingLedger() {\n' + '  // excerptOnly account balance details\n'.repeat(24) + '}');
+      }
+      const projectId = object(await call(client, 'project_open', {root: projectRoot})).id;
+      const response = await client.callTool({name:'project_context',
+        arguments:{projectId, task:'billingLedger', format:'compact', intent:'modify'}});
+      const result = object(response.structuredContent?.result);
+      const files = array(result.files).map(object);
+      expect(files.some(f => f.excerpt)).toBe(true);
+      const text = response.content?.[0]?.type === 'text' ? response.content[0].text : '';
+      expect(text.length).toBeLessThanOrEqual(500);
+      expect(text).not.toContain('excerptOnly');
+      expect(JSON.parse(text)).toMatchObject({
+        elapsedMs: object(result.metrics).elapsedMs, fileCount: files.length,
+        files: expect.arrayContaining([{path: files[0]!.path, line: files[0]!.line}]),
+        warnings: result.warningCount, shortened: object(result.budget).shortened,
+      });
     } finally {
       await client.close();
       await server.close();
@@ -568,9 +692,11 @@ describe("Project Context MCP", () => {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
-      const opened = await call(client, "project_open", { root: projectRoot });
+      // Isolate the cancelled run from background watcher retries, which can
+      // otherwise become the latest run before the assertion reads it.
+      const opened = await call(client, "project_open", { root: projectRoot, mode: "fresh" });
       const projectId = object(opened).id as string;
-      await call(client, "project_index", { projectId });
+      await call(client, "project_watch", { action: "stop", projectId });
 
       const app = await ProjectContextApp.create();
       const db = app.projects.projectDatabase(projectId);
@@ -592,10 +718,12 @@ describe("Project Context MCP", () => {
       await expect(pending).rejects.toThrow(/AbortError/);
       expect(sawSearchIndexProgress).toBe(true);
 
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      // The client rejects before the server finishes recording cancellation.
       const verifier = await ProjectContextApp.create();
       try {
-        expect(object(verifier.health(projectId).lastIndexRun).status).toBe("failed");
+        await vi.waitFor(() => {
+          expect(object(verifier.health(projectId).lastIndexRun).status).toBe("failed");
+        }, { timeout: 2000 });
       } finally {
         verifier.close();
       }

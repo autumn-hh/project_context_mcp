@@ -82,16 +82,24 @@ export const PROJECT_IGNORE_FILES: readonly string[] = [".git/info/exclude", ".g
 
 /** Default patterns plus the project's root ignore files. The indexer and watcher must share this. */
 export function projectIgnoreMatcher(rootPath: string): Ignore {
-  const matcher = ignore().add(defaultIgnorePatterns(rootPath));
+  return projectIgnoreRules(rootPath).matcher;
+}
+
+export function projectIgnoreRules(rootPath: string) {
+  const defaults = defaultIgnorePatterns(rootPath);
+  const matcher = ignore().add(defaults);
+  const rules: string[] = [];
   for (const fileName of PROJECT_IGNORE_FILES) {
     try {
-      matcher.add(readFileSync(join(rootPath, fileName), "utf8"));
+      const content = readFileSync(join(rootPath, fileName), "utf8");
+      matcher.add(content);
+      rules.push(fileName, content);
     } catch (error) {
       // ENOTDIR: in worktrees and submodules .git is a file; their shared exclude file is not read.
       if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
     }
   }
-  return matcher;
+  return { matcher, fingerprint: sha256(JSON.stringify([defaults, rules])) };
 }
 
 const secretNames = new Set([

@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { ProjectContextApp } from "../core/app.js";
+import { evaluateFiles } from "./file-suite.js";
+import { evaluateScopes } from "./scope-suite.js";
 import type { SearchHit } from "../search/search-service.js";
 
 export interface QualityMetrics {
@@ -46,12 +48,17 @@ export interface EvaluationReport {
   generatedAt: string;
   environment: { node: string; platform: NodeJS.Platform; arch: string };
   quality: QualityMetrics;
+  files: Awaited<ReturnType<typeof evaluateFiles>>;
+  scopes: Awaited<ReturnType<typeof evaluateScopes>>;
   performance: PerformanceMetrics;
   thresholds: EvaluationThresholds;
   passed: boolean;
 }
 
 export interface EvaluationThresholds {
+  fileGroupTop1: number;
+  fileSplitMrr: number;
+  fileRecallAt5: number;
   searchRecallAt5: number;
   searchMrr: number;
   contextRequiredRecall: number;
@@ -62,6 +69,9 @@ export interface EvaluationThresholds {
 }
 
 export const DEFAULT_THRESHOLDS: EvaluationThresholds = {
+  fileGroupTop1: 0.9,
+  fileSplitMrr: 0.95,
+  fileRecallAt5: 1,
   searchRecallAt5: 1,
   searchMrr: 0.8,
   contextRequiredRecall: 1,
@@ -95,15 +105,19 @@ export async function runEvaluation(iterations = 30): Promise<EvaluationReport> 
     try {
       const quality = await evaluateQuality(app, qualityProject, candidateProject);
       const performanceMetrics = await measurePerformance(app, performanceProject, fileCount, iterations);
+      const files = await evaluateFiles(app, join(tempRoot, "file-project"));
+      const scopes = await evaluateScopes(app, join(tempRoot, "scope-project"));
       const report: EvaluationReport = {
         schemaVersion: 1,
         implementationVersion: await implementationVersion(),
         generatedAt: new Date().toISOString(),
         environment: { node: process.version, platform: process.platform, arch: process.arch },
         quality,
+        files,
+        scopes,
         performance: performanceMetrics,
         thresholds: DEFAULT_THRESHOLDS,
-        passed: passesThresholds(quality, DEFAULT_THRESHOLDS),
+        passed: passesThresholds(quality, DEFAULT_THRESHOLDS) && passesRetrieval(files, scopes, DEFAULT_THRESHOLDS),
       };
       return report;
     } finally {
@@ -113,6 +127,14 @@ export async function runEvaluation(iterations = 30): Promise<EvaluationReport> 
     restoreEnvironment(previousEnvironment);
     await rm(tempRoot, { recursive: true, force: true });
   }
+}
+
+export function passesRetrieval(files: EvaluationReport["files"], scopes: EvaluationReport["scopes"], thresholds: EvaluationThresholds): boolean {
+  return files.cases > 0 && files.recallAt5 >= thresholds.fileRecallAt5
+    && ["zh", "mixed", "en", "symbol", "path", "docs", "tests"].every(key =>
+      (files.groups[key]?.top1 ?? 0) >= thresholds.fileGroupTop1)
+    && ["development", "holdout"].every(key => (files.splits[key]?.mrrAt10 ?? 0) >= thresholds.fileSplitMrr)
+    && scopes.cases > 0 && scopes.passed === scopes.cases;
 }
 
 export function passesThresholds(quality: QualityMetrics, thresholds: EvaluationThresholds): boolean {
@@ -351,7 +373,7 @@ function round(value: number): number {
   return Math.round(value * 1_000) / 1_000;
 }
 
-function captureEnvironment(): Record<string, string | undefined> {
+export function captureEnvironment(): Record<string, string | undefined> {
   return {
     PROJECT_CONTEXT_HOME: process.env.PROJECT_CONTEXT_HOME,
     PROJECT_CONTEXT_ALLOWED_ROOTS: process.env.PROJECT_CONTEXT_ALLOWED_ROOTS,
@@ -359,7 +381,7 @@ function captureEnvironment(): Record<string, string | undefined> {
   };
 }
 
-function restoreEnvironment(previous: Record<string, string | undefined>): void {
+export function restoreEnvironment(previous: Record<string, string | undefined>): void {
   for (const [name, value] of Object.entries(previous)) {
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;

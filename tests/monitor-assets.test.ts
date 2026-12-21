@@ -77,9 +77,32 @@ it("renders estimated window and budget limits and clears missing snapshots", ()
   expect(host.replaceChildren).toHaveBeenCalledTimes(2);
 });
 
+it("renders ranked feedback without treating missing cost as zero", () => {
+  const host = {hidden:false, textContent:""};
+  const table = vi.fn();
+  const render = new Function("document", "formatDate", "table", MONITOR_JS + "monitorTable = table; return renderFeedback;")(
+    {getElementById:()=>host}, String, table);
+  render({tasks:1, zeroHitTasks:1, firstCoverage:0, cumulativeCoverage:0, mrr:0, recallAt5:0, recallAt10:0, tokensPerHit:null,
+    samples:[{at:2,firstHits:0,changed:3,firstRank:null,laterHits:0,misses:3,contexts:1,tokensPerHit:null}]});
+  expect(host.textContent).toMatch(/首次覆盖 0.0%.*MRR 0.000.*零命中 1\/1.*Token —/);
+  expect(table.mock.calls[0]![2]).toEqual([["2","0/3",null,0,3,1,"—"]]);
+  render({tasks:0});
+  expect(host.hidden).toBe(true);
+});
+
 it("highlights failures, missed warnings and slow tools with enough observations", () => {
   const tips = new Function(MONITOR_JS + " return monitorTips;")();
   expect(tips({}, {}, [])).toEqual([]);
+  expect(tips({}, {}, [], {budgets:[],feedback:{tasks:0,excluded:2}})[0]).toMatch(/等待.*已排除 2/);
+  expect(tips({}, {}, [], {budgets:[],feedback:{tasks:0,excluded:2,exclusions:{missingContext:2},unlinkedCompletions:1}}).join(' '))
+    .toMatch(/关联任务可评 0\/2.*时段内无关联组装 2.*1 次完成调用缺少任务标识/);
+  const feedback = {tasks:1,changed:3,firstHits:1,laterHits:1,misses:1,contexts:2,repeats:1,tokens:159,memories:4};
+  expect(tips({}, {}, [], {budgets:[],feedback})[0]).toMatch(/覆盖 1\/3.*补齐 1.*未覆盖 1.*159 Token.*4 条/);
+  const reuseTip = (requests: number, hits: number, savedTokens: number) =>
+    tips({}, {}, [], {budgets:[],reuse:{requests,hits,files:2,savedTokens}})[0];
+  expect(reuseTip(0,0,-11)).toContain("净增加约 11 Token");
+  expect(reuseTip(2,1,19)).toContain("命中 1/2 次（50%），复用 2 条，计入时段内快照开销后响应净减少约 19 Token");
+  expect(reuseTip(1,0,0)).toContain("持平");
   const lines = tips({p95:100,failed:1,omittedWarnings:2,repeats:3,same:1,changed:0,unknown:2},
     {sameContexts:1,sameTokens:450},[{tool:"rare",calls:1,p95:999},{tool:"open",failed:1,calls:8,p95:500}]).join('');
   expect(lines).toMatch(/open × 1.*遗漏 2 条警告.*open 500 ms.*相同 1，变化 0，未知 2.*450 Token/);
@@ -107,6 +130,23 @@ it("uses paired budgets and only known usage samples on the dashboard", () => {
   expect(values(quality).slice(0,3)).toEqual(['0.0%','—','40.0%']);
 });
 
+it('renders the retained file ranking separately from the actual response using text nodes', () => {
+  const labels: string[] = [];
+  const element = (_tag:string,_class:string,text?:string) => {
+    if (text) labels.push(text);
+    return {append:vi.fn()};
+  };
+  const render = new Function('element', MONITOR_JS+' return renderSnapshot;')(element);
+  const result = {files:[],reuse:{order:[1]},warnings:['example']};
+  render({append:vi.fn()},{snapshot:{request:{task:'demo'},result,rankedFiles:[{path:'a.ts',line:8,excerpt:'<example>'}]}});
+  expect(labels).toEqual(expect.arrayContaining(['demo','1 · a.ts L8','<example>',JSON.stringify(result,null,2)]));
+  expect(labels).not.toContain('检索诊断');
+  const retrieval = {initialFiles:0,addedFiles:3,scopeRejected:2,scopeRecovered:1,selectedMemories:4};
+  render({append:vi.fn()},{snapshot:{request:{task:'demo'},result,retrieval}});
+  expect(labels).toEqual(expect.arrayContaining(['检索诊断','候选文件 · 首次命中 0 · 补检新增 3',
+    '项目记忆 · 作用域过滤 2 · 补检恢复 1 · 预算裁剪前入选 4']));
+});
+
 it("filters recent calls without counting a failed search as empty", () => {
   const table = vi.fn();
   const filter = {value:'empty'};
@@ -119,6 +159,9 @@ it("filters recent calls without counting a failed search as empty", () => {
   filter.value='failed';
   render();
   expect(table.mock.calls[1]![2][0][2]).toBe('project_search');
+  filter.value='context';
+  render();
+  expect(table.mock.calls[2]![2].map((row:string[])=>row[2])).toEqual(['project_context']);
 });
 
 it("sorts latency without changing the call order", () => {
@@ -166,10 +209,11 @@ it("exposes the local monitor and cancels stale reads when filters or views chan
   const elements = new Map<string, unknown>([
     ["monitor-view", view], ["mon-project", project], ["mon-hours", { value: "24" }],
     ["mon-auto", { checked: true }], ["mon-status", {}], ["mon-content", {}], ["mon-message", message],
+    ["mon-usage", {}], ["mon-usage-summary", {}], ["mon-usage-body", {}], ["mon-usage-group", {}], ["mon-usage-table", {replaceChildren:vi.fn()}],
   ]);
   let resolveFirst!: (value: unknown) => void;
   const first = new Promise(resolve => { resolveFirst = resolve; });
-  const fetchJson = vi.fn().mockReturnValueOnce(first).mockResolvedValue({ enabled: true, summary: { calls: 0 } });
+  const fetchJson = vi.fn().mockReturnValueOnce(first).mockResolvedValueOnce({ enabled: true, summary: { calls: 0 } }).mockRejectedValue(new Error("offline"));
   const schedule = vi.fn().mockReturnValue(123);
   const cancel = vi.fn();
   const refresh = new Function("document", "fetchJson", "formatDate", "setTimeout", "clearTimeout", MONITOR_JS + "\nreturn refreshMonitor;")(
@@ -180,6 +224,9 @@ it("exposes the local monitor and cancels stale reads when filters or views chan
   await refresh();
   expect(fetchJson.mock.calls[0]![1].signal.aborted).toBe(true);
   expect(fetchJson.mock.calls[1]![0]).toBe("/api/monitor?hours=24&projectId=p1");
+  expect(fetchJson.mock.calls[2]![0]).toBe("/api/monitor/usage?hours=24&projectId=p1");
+  expect(fetchJson.mock.calls[2]![1].signal).toBe(fetchJson.mock.calls[1]![1].signal);
+  expect(elements.get("mon-usage-summary")).toMatchObject({textContent:"用量读取失败"});
   resolveFirst({ summary: { calls: 5 } });
   await oldRead;
   expect(message.textContent).toContain("暂无记录");
@@ -187,5 +234,71 @@ it("exposes the local monitor and cancels stale reads when filters or views chan
   view.hidden = true;
   await refresh();
   expect(cancel).toHaveBeenLastCalledWith(123);
-  expect(fetchJson).toHaveBeenCalledTimes(2);
+  expect(fetchJson).toHaveBeenCalledTimes(3);
+});
+
+it("shows Codex usage per completed turn, switches groups and clears stale totals", () => {
+  const group = {value:"comparison",onchange:vi.fn()};
+  const summary = {textContent:""};
+  const body = {hidden:true};
+  const elements = new Map<string,unknown>([["mon-usage",{}],["mon-usage-group",group],["mon-usage-summary",summary],
+    ["mon-usage-body",body],["mon-usage-table",{replaceChildren:vi.fn()}]]);
+  const table = vi.fn();
+  const render = new Function("document","table",MONITOR_JS+"monitorTable=table; return renderUsage;")(
+    {getElementById:(id:string)=>elements.get(id)},table);
+  const total = {input:100,cached:40,output:7,requests:5,turns:2,contexts:1,reads:2,requeries:3,cost:null};
+  render({enabled:true,partial:true,total,assisted:total,other:{...total,input:0,cached:0,turns:0},models:[{...total,label:"model A",cost:.000123}]});
+  expect(summary.textContent).toContain("每回合未缓存输入 30 Token · 缓存命中 40.0%");
+  expect(summary.textContent).toContain("估算费用 — · 部分样本");
+  expect(table.mock.calls[0]![2][2]).toContain("—");
+  group.value="models";
+  group.onchange();
+  expect(table.mock.calls[1]![2][1]).toEqual(["model A","2","5","100","40.0%","60","30","7","1","2","3","$0.000123"]);
+  const period = {textContent:"",hidden:true};
+  elements.set("mon-usage-period",period);
+  group.value="periods";
+  render({enabled:true,partial:true,total,assisted:total,recheckedTurns:1,baseline:{total:{...total,input:160},assistedTurns:1,recheckedTurns:0,crossing:2}});
+  expect(table.mock.calls[2]![2][0]).toEqual(["本期","2","5","30","12","40.0%","50.0% (1/2)","4","—","—"]);
+  expect(period.textContent).toContain("-50.0%");
+  expect(period.textContent).toContain("日志采样不完整");
+  const matched = {groups:1,currentTurns:1,previousTurns:2,currentPerTurn:30,previousPerTurn:20,currentPerRequest:10,previousPerRequest:8};
+  const baseline = {total:{...total,input:160},assistedTurns:1,recheckedTurns:0,crossing:2,matched};
+  render({enabled:true,partial:true,total,assisted:total,recheckedTurns:1,baseline});
+  expect(period.textContent).toContain("本期 1/2、前期 2/2");
+  expect(period.textContent).toContain("+50.0%");
+  expect(period.textContent).toContain("+25.0%");
+  expect(period.textContent).toContain("日志采样不完整");
+  expect(table.mock.calls[3]![2]).toEqual(table.mock.calls[2]![2]);
+  matched.previousPerTurn = matched.previousPerRequest = 0;
+  render({enabled:true,total,assisted:total,baseline});
+  expect(period.textContent).toContain("基数为零");
+  expect(period.textContent).not.toContain("%");
+  matched.groups = 0;
+  render({enabled:true,total,assisted:total,baseline});
+  expect(period.textContent).toContain("暂无法比较");
+  expect(period.textContent).not.toContain("%");
+  render({enabled:true,total,assisted:total,recheckedTurns:0,baseline:{total:{turns:0}}});
+  expect(period.textContent).toContain("暂无法比较");
+  const adaptive = {quality:"仅供参考",groups:1,minTurns:5,currentTurns:5,previousTurns:6,extendedGroups:1,historyHours:48,
+    previousPerTurn:60,currentPerTurn:30,previousPerRequest:12,currentPerRequest:10,previousRequestsPerTurn:5,currentRequestsPerTurn:3};
+  const sample = {enabled:true,total:{...total,turns:5,readRequests:2,consecutiveReads:1},assisted:total,baseline:{total:{turns:0},adaptive},
+    workloads:[{label:"无工具调用",turns:5,uncached:60,median:10,p75:15,p90:20}],
+    activity:[{label:"文件读取",requests:2,uncached:30}]};
+  render(sample);
+  expect(period.textContent).toContain("最长回看 48 小时");
+  expect(period.textContent).toContain("5.00 → 3.00");
+  expect(period.textContent).toContain("-50.0%");
+  render({...sample,baseline:{...baseline,adaptive:{...adaptive,groups:0,quality:"样本不足"}}});
+  expect(period.textContent).toContain("样本不足");
+  expect(period.textContent).not.toContain("%");
+  group.value="workloads";
+  group.onchange();
+  expect(table.mock.calls.at(-1)![2][0]).toEqual(["无工具调用","5","60","12","10","15","20"]);
+  group.value="activity";
+  group.onchange();
+  expect(table.mock.calls.at(-1)![2][0]).toEqual(["文件读取","2","30","50.0%","15"]);
+  expect(period.textContent).toContain("关联 2 次请求（含混合活动），其中 1 次");
+  render({enabled:true,total:{turns:0}});
+  expect(body.hidden).toBe(true);
+  expect(summary.textContent).toContain("没有符合条件");
 });

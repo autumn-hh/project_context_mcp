@@ -1,3 +1,4 @@
+import { DETAIL_HTML, DETAIL_CSS, DETAIL_JS } from './monitor-details.js';
 import { MONITOR_TREND_CSS, MONITOR_TREND_JS } from "./monitor-trend.js";
 
 export const MONITOR_HTML = String.raw`
@@ -11,12 +12,25 @@ export const MONITOR_HTML = String.raw`
         <select id="mon-project" aria-label="监测项目"><option value="">全部项目</option></select>
         <select id="mon-hours" aria-label="监测范围"><option value="1">最近 1 小时</option><option value="24" selected>最近 24 小时</option><option value="168">最近 7 天</option></select>
         <label><input type="checkbox" id="mon-auto" checked>每 15 秒刷新</label>
+        <button type="button" class="secondary-button" id="mon-details">组装详情</button>
         <button type="button" class="secondary-button" id="mon-refresh">立即刷新</button>
         <button id="mon-full" type="button" aria-pressed="false">全屏</button>
       </div>
     </header>
     <div class="mon-body">
       <div id="mon-message" role="alert" hidden></div>
+      <details id="mon-usage" class="mon-panel" hidden>
+        <summary><strong>Codex 用量</strong> <span id="mon-usage-summary"></span></summary>
+        <div id="mon-usage-body" hidden>
+          <div class="mon-heading">
+            <select id="mon-usage-group" aria-label="用量分组"><option value="periods">历史基线与时段对比</option><option value="workloads">按工具调用次数分层</option><option value="activity">按请求前的工具活动</option><option value="comparison">按是否组装上下文</option><option value="models">按模型</option><option value="days">按日期</option><option value="turns">最近 20 个回合</option></select>
+            <span>仅统计筛选期内开始并完成的回合，组间差异也受模型和任务难度影响。</span>
+          </div>
+          <div id="mon-usage-table" class="mon-table" tabindex="0" role="region" aria-label="Codex 用量明细"></div>
+          <p id="mon-usage-period" hidden></p>
+          <p>按工作目录匹配项目。组装、首次组装后的文件读取和补查按工具记录估计，脚本封装可能漏计或误计。仅扫描近期本机会话，每分钟更新。缺少模型单价时显示 —，实际扣费以账单为准。</p>
+        </div>
+      </details>
       <div id="mon-content" hidden>
         <div id="mon-metrics"></div>
         <div id="mon-session" hidden></div>
@@ -36,18 +50,25 @@ export const MONITOR_HTML = String.raw`
             <div id="mon-tools" class="mon-table" tabindex="0" role="region" aria-label="各工具表现"></div>
           </section>
           <section class="mon-panel">
-            <div class="mon-heading"><h2>最近调用</h2><span id="mon-count"></span><select id="mon-filter" aria-label="筛选最近调用"><option value="all">全部记录</option><option value="failed">失败</option><option value="truncated">截断</option><option value="same">同结果复查</option><option value="empty">空结果</option></select></div>
+            <div class="mon-heading"><h2>最近调用</h2><span id="mon-count"></span><select id="mon-filter" aria-label="筛选最近调用"><option value="all">全部记录</option><option value="context">上下文组装</option><option value="failed">失败</option><option value="truncated">截断</option><option value="same">同结果复查</option><option value="empty">空结果</option></select></div>
             <div id="mon-recent" class="mon-table" tabindex="0" role="region" aria-label="最近调用明细"></div>
           </section>
         </div>
+        <details id="mon-feedback" hidden>
+          <summary id="mon-feedback-summary"></summary>
+          <p>覆盖率按申报改动文件计算。Recall@5、Recall@10 和 MRR 按任务平均，使用时段内首次组装的去重文件顺序，未命中记零。累计覆盖包含后续关联检索。每命中成本为组装估算 Token 除以累计命中文件数，缺少用量或零命中时留空。仅展示最近 20 个样本，汇总包含全部有效样本。文件重合不能证明实际采纳。</p>
+          <div id="mon-feedback-table" class="mon-table" tabindex="0" role="region" aria-label="任务反馈明细"></div>
+        </details>
         <div class="mon-tips" id="mon-tips" hidden><strong>重点关注</strong><ul id="mon-advice"></ul></div>
       </div>
       <details><summary>统计口径与数据范围</summary>本机保留近 7 天最多 10,000 条调用。5 分钟内同项目、同工具、同参数再次检索计为复查。同结果复查率以全部检索为分母，可能包含必要复查。精简首查完整率只统计有明细的首次请求，无截断且未额外缩短预览计为完整，不能据此判断检索是否正确。截断后复查只统计已观察满 5 分钟的截断首查，复查须同参且成功。空结果指成功检索返回 0 条文件或命中，仍可能有其他证据。平均 Token 仅统计有用量的成功上下文，预算利用率按配对样本的组装总量除以分配总量。估算不代表模型账单或任务成功率。</details>
     </div>
   </div>
+${DETAIL_HTML}
 </section>`;
 
 export const MONITOR_CSS = String.raw`
+${DETAIL_CSS}
 .app-header .view-tabs { min-width: 0; overflow-x: auto; justify-content: safe center; scrollbar-width: thin; }
 .app-header .view-tabs .tab { flex: 0 0 auto; }
 @media (min-width: 981px) and (max-width: 1120px) { .app-header .view-tabs .tab { padding-inline: 7px; } }
@@ -101,6 +122,14 @@ export const MONITOR_CSS = String.raw`
 .mon-spark i { flex:1; min-width:0; border-radius:2px; background:var(--accent); opacity:.64; }
 .mon-spark i:hover { opacity:1; }
 .mon-wrap summary { cursor:pointer; width:fit-content; }
+#mon-usage { margin:var(--space) 0; padding-block:.85em; }
+#mon-usage summary { width:100%; line-height:1.7; }
+#mon-usage summary strong { margin-right:1em; color:var(--text); font-size:1.1em; }
+#mon-usage summary:hover strong { color:var(--accent); }
+#mon-usage .mon-heading { margin-top:1em; }
+#mon-usage p { margin-bottom:0; line-height:1.6; }
+#monitor-view #mon-usage-table,#monitor-view #mon-feedback-table { height:auto; max-height:22em; color:var(--text); }
+#mon-usage-table td:first-child { white-space:normal; overflow-wrap:anywhere; min-width:9em; max-width:19em; }
 .mon-key { color:var(--accent); }
 .mon-key:before { content:""; display:inline-block; width:.65em; height:.65em; border-radius:50%; background:currentColor; margin-right:.45em; }
 .mon-error { color:var(--danger); }
@@ -136,12 +165,14 @@ ${MONITOR_TREND_CSS}
 `;
 
 export const MONITOR_JS = String.raw`
+${DETAIL_JS}
   ${MONITOR_TREND_JS}
   var monitorTools = [];
   var monitorRecent = [];
   var monitorTimer, monitorRequest, monitorFilter;
   function mon(id) { return document.getElementById("mon-" + id); }
   function bindMonitor() {
+    mon('details').onclick = function () { openAssembly(mon('project').value); };
     var panel = document.getElementById("monitor-view"), full = mon("full");
     function syncFull() {
       var active = document.fullscreenElement === panel || panel.classList.contains("mon-expanded");
@@ -161,7 +192,7 @@ export const MONITOR_JS = String.raw`
     };
     document.addEventListener("fullscreenchange", syncFull);
     document.addEventListener("keydown", function (event) {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || mon('drawer').open) return;
       if (document.fullscreenElement === panel) {
         document.exitFullscreen().catch(syncFull);
       } else if (panel.classList.contains("mon-expanded")) {
@@ -203,6 +234,7 @@ export const MONITOR_JS = String.raw`
     if (mon("project").value) params.set("projectId", mon("project").value);
     if (monitorFilter !== params.toString()) {
       monitorFilter = params.toString();
+      mon("usage").hidden = true;
       mon("content").hidden = mon("message").hidden = true;
       mon("status").textContent = "正在加载调用记录…";
     }
@@ -214,6 +246,7 @@ export const MONITOR_JS = String.raw`
       mon("message").hidden = !!data.summary.calls;
       if (data.summary.calls) renderMonitor(data);
       else mon("message").textContent = "当前范围暂无记录。请确认新版 MCP 服务启用了采集并与工作台使用同一存储目录，调用工具后再刷新。";
+      await refreshUsage(params, request.signal);
     } catch (error) {
       if (request.signal.aborted) return;
       mon("message").hidden = false;
@@ -222,6 +255,105 @@ export const MONITOR_JS = String.raw`
     } finally {
       if (!request.signal.aborted && mon("auto").checked) monitorTimer = setTimeout(refreshMonitor, 15000);
     }
+  }
+  async function refreshUsage(params, signal) {
+    try {
+      var usage = await fetchJson("/api/monitor/usage?" + params, {signal:signal});
+      if (!signal.aborted) renderUsage(usage);
+    } catch {
+      if (!signal.aborted) renderUsage(null);
+    }
+  }
+  function renderUsage(data) {
+    var group = mon("usage-group"), summary = mon("usage-summary"), total = data && data.total;
+    var note = data && data.partial ? " · 部分样本" : "";
+    mon("usage").hidden = false;
+    mon("usage-body").hidden = true;
+    group.onchange = null;
+    if (!data || !data.enabled || !total || !total.turns) {
+      summary.textContent = !data ? "用量读取失败" : !data.enabled ? "用量统计已关闭" : "没有符合条件的完整回合" + note;
+      mon("usage-table").replaceChildren();
+      return;
+    }
+    function fmt(value) { return value.toLocaleString("zh-CN"); }
+    function average(value,n) { return n ? fmt(Math.round(value/n)) : "—"; }
+    function cache(s) { return s.input ? (100*s.cached/s.input).toFixed(1) + "%" : "—"; }
+    function cost(s) { return s.cost == null ? "—" : "$" + s.cost.toLocaleString("en-US", {minimumFractionDigits:2, maximumFractionDigits:12}); }
+    summary.textContent = fmt(total.turns) + " 回合 · 每回合未缓存输入 " + average(total.input-total.cached,total.turns) +
+      " Token · 缓存命中 " + cache(total) + (data.assisted.turns && data.recheckedTurns != null ?
+        " · 组装后补查 " + (100*data.recheckedTurns/data.assisted.turns).toFixed(1) + "% (" + data.recheckedTurns + "/" + data.assisted.turns + ")" : "") +
+      " · 输出 " + fmt(total.output) + " Token · 估算费用 " + cost(total) + note;
+    function draw() {
+      var note = mon("usage-period");
+      if (note) note.hidden = !["periods","workloads","activity"].includes(group.value);
+      if (group.value === "workloads" || group.value === "activity") {
+        var tiers = group.value === "workloads", records = data[group.value] || [];
+        note.textContent = (tiers ? "按每回合工具调用次数分层，分位数为每回合未缓存输入。调用量仅近似反映工作量。" :
+          "按相邻模型请求间观察到的工具活动归类，每次请求只计一次。未缓存输入包含整个请求，无法单独计量工具返回。") +
+          (!tiers && total.readRequests != null ? " 组装后估计读取操作 " + fmt(total.reads) + " 次，关联 " + fmt(total.readRequests) +
+            " 次请求（含混合活动），其中 " + fmt(total.consecutiveReads) + " 次与上一次请求前均有读取。连续读取可能涉及不同文件或行段。" : "") +
+          (data.partial ? " 日志采样不完整。" : "");
+        monitorTable("usage-table",tiers ? ["调用次数","回合","未缓存输入","均值","中位数","P75","P90"] :
+          ["请求前活动","请求","未缓存输入","输入占比","未缓存 / 请求"],records.map(function (r) {
+            return tiers ? [r.label,fmt(r.turns),fmt(r.uncached),average(r.uncached,r.turns),fmt(r.median),fmt(r.p75),fmt(r.p90)] :
+              [r.label,fmt(r.requests),fmt(r.uncached),total.input>total.cached ? (100*r.uncached/(total.input-total.cached)).toFixed(1)+"%" : "—",average(r.uncached,r.requests)];
+          }));
+        return;
+      }
+      if (group.value === "periods") {
+        var base = data.baseline, prev = base && base.total;
+        function period(label,s,a,r) {
+          return [label,fmt(s.turns),fmt(s.requests),average(s.input-s.cached,s.turns),average(s.input-s.cached,s.requests),
+            cache(s),a ? (100*r/a).toFixed(1)+"% ("+r+"/"+a+")" : "—",average(s.output,s.turns),
+            cost({cost:s.cost == null ? null : s.cost/s.turns}),cost(s)];
+        }
+        var rows = [period("本期",total,data.assisted.turns,data.recheckedTurns)];
+        var message = "前期无完整回合，暂无法比较。";
+        if (prev && prev.turns) rows.push(period("前期",prev,base.assistedTurns,base.recheckedTurns));
+        if (base && (base.adaptive || (prev && prev.turns))) {
+          var matched = base.adaptive || base.matched;
+          function delta(before,after) {
+            if (before == null || after == null) return "—";
+            var values = fmt(Math.round(before)) + " → " + fmt(Math.round(after));
+            if (!before) return values + "（基数为零）";
+            var change = (after/before-1)*100;
+            return values + "（" + (change>0?"+":"") + change.toFixed(1) + "%）";
+          }
+          if (base.adaptive) {
+            message = matched.quality + " · 同项目、模型和调用档位，本期与历史每组各需至少 " + matched.minTurns + " 回合。";
+            if (matched.groups) {
+              message += "覆盖本期 " + matched.currentTurns + "/" + total.turns + " 回合，历史 " + matched.previousTurns +
+                " 回合，" + matched.extendedGroups + " 组扩展取样，最长回看 " + matched.historyHours + " 小时。历史 → 本期，未缓存输入每回合 " +
+                delta(matched.previousPerTurn,matched.currentPerTurn) + "，每请求 " + delta(matched.previousPerRequest,matched.currentPerRequest) +
+                "，每回合请求 " + matched.previousRequestsPerTurn.toFixed(2) + " → " + matched.currentRequestsPerTurn.toFixed(2) + "。";
+            } else message += "暂无法比较。";
+          } else if (!matched) {
+            message = "未校正的每回合未缓存输入 " + delta((prev.input-prev.cached)/prev.turns,(total.input-total.cached)/total.turns) + "。";
+          } else if (!matched.groups) {
+            message = "两期没有可匹配的项目和模型，暂无法比较。";
+          } else {
+            message = "同项目同模型 " + matched.groups + " 组，覆盖本期 " + matched.currentTurns + "/" + total.turns +
+              "、前期 " + matched.previousTurns + "/" + prev.turns + " 回合。按本期回合占比校正后，未缓存输入（前期 → 本期）每回合 " +
+              delta(matched.previousPerTurn,matched.currentPerTurn) + "，每请求 " + delta(matched.previousPerRequest,matched.currentPerRequest) + "。";
+          }
+        }
+        note.textContent = message + (base && base.crossing ? " 已排除跨期回合 " + base.crossing + " 个。" : "") +
+          (data.partial ? " 日志采样不完整。" : "") + " 下表为原始统计。任务复杂度可能不同，差异不能直接归因于版本更新。";
+        monitorTable("usage-table",["时段","回合","请求","未缓存 / 回合","未缓存 / 请求","缓存命中率","组装后补查率","输出 / 回合","估算费用 / 回合","估算费用"],rows);
+        return;
+      }
+      var comparison = group.value === "comparison";
+      var rows = comparison ? [data.assisted,data.other] : data[group.value];
+      var labels = {comparison:"上下文组装",models:"模型",days:"日期",turns:"回合（北京时间）"};
+      monitorTable("usage-table", [labels[group.value],"回合","请求","输入","缓存命中率","未缓存输入","未缓存 / 回合","输出","组装","读取","补查","估算费用"],
+        [total].concat(rows).map(function (s,i) {
+          var label = !i ? "筛选期合计" : comparison ? (i === 1 ? "已组装" : "未观察到组装") : s.label;
+          return [label,fmt(s.turns),fmt(s.requests),fmt(s.input),cache(s),fmt(s.input-s.cached),average(s.input-s.cached,s.turns),fmt(s.output),fmt(s.contexts),fmt(s.reads),fmt(s.requeries),cost(s)];
+        }));
+    }
+    draw();
+    group.onchange = draw;
+    mon("usage-body").hidden = false;
   }
   function renderSession(sample) {
     var host = mon("session");
@@ -290,6 +422,7 @@ export const MONITOR_JS = String.raw`
       stat("预算利用率",e.budgetUsed,e.budgetTotal,e.budgetSamples ? e.budgetSamples + " 次采样" : "暂无样本"),
       stat("同参复查",s.repeats,s.queries)
     );
+    renderFeedback(data.diagnostics && data.diagnostics.feedback);
     var tips = monitorTips(s,q,data.tools,data.diagnostics);
     mon("advice").replaceChildren(...tips.map(function (tip) { return element("li", "", tip); }));
     mon("tips").hidden = !tips.length;
@@ -299,16 +432,18 @@ export const MONITOR_JS = String.raw`
     renderRecent();
   }
   function budgetName(source) {
-    return ({manual:"手动", automatic:"自动", history:"历史调整", session:"窗口调整", default:"默认"})[source];
+    return ({manual:"手动", automatic:"自动", history:"历史调整", priority:"关键证据扩容", session:"窗口调整", default:"默认"})[source];
   }
   function phaseName(phase) {
     var names = {app:"初始化",open:"打开项目",session:"窗口采样",ready:"索引准备",semantic:"语义检索",
+      flush:"待处理索引同步",finish:"任务写入",serialize:"响应编码",scan:"文件扫描与索引",finalize:"索引收尾",lease:"索引锁申请",vcs:"版本控制快照",
       search:"检索",memory:"记忆",relations:"关系",history:"历史记录",pack:"组装"};
     return (names[phase.stage] || "其他") + " " + Number(phase.ms.toFixed(1)) + " ms";
   }
   function renderRecent() {
     var filter = mon("filter").value;
     var rows = monitorRecent.filter(function (r) {
+      if (filter === 'context') return r.tool === 'project_context';
       if (filter === "same") return r.comparison === "same";
       if (filter === "empty") return !r.failed && r.returned === 0 && ["project_context","project_search","project_search_enhanced","project_find_files"].includes(r.tool);
       return filter === "failed" ? r.failed : filter === "truncated" ? r.truncated : true;
@@ -323,13 +458,35 @@ export const MONITOR_JS = String.raw`
       return [formatDate(r.at), project ? project.name : r.projectId || "全局", r.tool, r.failed ? "失败" : "成功", r.ms, r.returned, r.tokens, tags.join(" · ") || "—"];
     }), function (row, i) {
       var item = rows[i];
+      if (item.tool === 'project_context' && item.projectId) {
+        var link = element('button','mon-detail-link','project_context · 详情');
+        link.type = 'button';
+        link.onclick = function () { openAssembly(item.projectId,item); };
+        row.cells[2].replaceChildren(link);
+      }
       if (item.projectId) row.cells[1].dataset.projectId = item.projectId;
       if (item.phase) row.cells[4].title = "已记录阶段中最长 · " + phaseName(item.phase);
       if (item.omittedFiles != null) row.cells[7].title = "遗漏文件 " + item.omittedFiles + "、警告 " + item.omittedWarnings + "、证据 " + item.omittedEvidence + "，缩短预览 " + item.shortened;
     });
   }
+  function renderFeedback(f) {
+    var host = mon("feedback");
+    host.hidden = !f || !f.tasks || f.mrr == null;
+    if (host.hidden) return;
+    function pct(value) { return (value * 100).toFixed(1) + "%"; }
+    function cost(value) { return value == null ? "—" : value.toFixed(1); }
+    mon("feedback-summary").textContent = "首次覆盖 " + pct(f.firstCoverage) + " · 累计 " + pct(f.cumulativeCoverage)
+      + " · Recall@5 " + pct(f.recallAt5) + " · Recall@10 " + pct(f.recallAt10) + " · MRR " + f.mrr.toFixed(3)
+      + " · 零命中 " + f.zeroHitTasks + "/" + f.tasks + " 个任务 · 每命中 Token " + cost(f.tokensPerHit);
+    monitorTable("feedback-table", ["完成时间","首次覆盖","首命中排名","后续补齐","遗漏","组装次数","每命中 Token"], f.samples.map(function (s) {
+      return [formatDate(s.at),s.firstHits + "/" + s.changed,s.firstRank,s.laterHits,s.misses,s.contexts,cost(s.tokensPerHit)];
+    }));
+  }
   function monitorTips(s,q,tools,d) {
     var tips = [];
+    var reuse = d && d.reuse;
+    if (reuse) tips.push("文件复用 · " + (reuse.requests ? "命中 " + reuse.hits + "/" + reuse.requests + " 次（" + Math.round(100*reuse.hits/reuse.requests) + "%），复用 " + reuse.files + " 条" : "尚无后续查询") +
+      "，计入时段内快照开销后响应" + (reuse.savedTokens === 0 ? "用量持平" : (reuse.savedTokens < 0 ? "净增加" : "净减少") + "约 " + Math.abs(reuse.savedTokens).toLocaleString() + " Token"));
     if (s.failed) tips.push("失败工具 · " + tools.filter(t=>t.failed).sort((a,b)=>b.failed-a.failed).slice(0,3).map(t=>t.tool + " × " + t.failed).join("、"));
     if (s.omittedWarnings) tips.push("遗漏 " + s.omittedWarnings + " 条警告，请优先分仓复核。");
     var slow = tools.filter(t=>t.calls >= 5 && t.p95 > s.p95).sort((a,b)=>b.p95-a.p95)[0];
@@ -337,6 +494,18 @@ export const MONITOR_JS = String.raw`
     if (d && d.slowest) tips.push(d.timedCalls + " 次分段采样中最慢 · " + d.slowest.tool + " " + d.slowest.ms + " ms，已记录阶段中最长为" + phaseName(d.slowest.phase));
     if (d && d.omittedRules) tips.push("有 " + d.omittedRules + " 条规则未装入上下文，建议缩小检索范围并复核约束");
     if (d && d.budgets.some(b=>b.cuts)) tips.push("按预算来源统计截断次数 / 样本数 · " + d.budgets.map(b=>budgetName(b.source) + " " + b.cuts + "/" + b.calls).join("、"));
+    var f = d && d.feedback;
+    if (f) tips.push((f.tasks ? "任务反馈 · " + f.tasks + " 个已完成任务 · 时段内首次组装覆盖 " + f.firstHits + "/" + f.changed + " 个申报改动文件，后续补齐 " + f.laterHits + "，未覆盖 " + f.misses
+      + " · 组装 " + f.contexts + " 次，重复 " + f.repeats + " 次，约 " + f.tokens.toLocaleString() + " Token · 按任务去重记忆 " + f.memories + " 条"
+      : "任务反馈 · 等待关联单项目精简组装且申报改动文件的任务完成")
+      + (f.tasks + f.excluded ? " · 关联任务可评 " + f.tasks + "/" + (f.tasks + f.excluded) : "")
+      + (f.excluded ? " · 已排除 " + f.excluded + " 个样本" : ""));
+    if (f && f.exclusions && f.excluded) {
+      var x = f.exclusions;
+      tips.push([x.missingCompletion && "缺完成反馈 " + x.missingCompletion, x.emptyChanges && "无申报改动 " + x.emptyChanges,
+        x.missingContext && "时段内无关联组装 " + x.missingContext, x.incompleteRetrieval && "检索记录不完整 " + x.incompleteRetrieval].filter(Boolean).join(" · "));
+    }
+    if (f && f.unlinkedCompletions) tips.push("另有 " + f.unlinkedCompletions + " 次完成调用缺少任务标识，无法去重");
     if (d && d.linkedQueries) tips.push(d.linkedQueries + " 次检索关联到 " + d.linkedTasks + " 个任务，其中 " + d.contextTasks + " 个成功组装过上下文");
     if (s.repeats) tips.push("复查结果 · 相同 " + s.same + "，变化 " + s.changed + "，未知 " + s.unknown + (q.sameContexts ? "。同结果上下文约 " + q.sameTokens.toLocaleString() + " Token" : ""));
     if (s.detailed && (s.omittedFiles || s.omittedEvidence || s.shortened)) tips.push(s.detailed + " 次精简明细 · 未装入文件 " + s.omittedFiles + " 条、证据 " + s.omittedEvidence + " 条，缩短预览 " + s.shortened + " 条");

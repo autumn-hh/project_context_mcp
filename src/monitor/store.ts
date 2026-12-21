@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { MONITOR_FILE, saveDetail } from './details.js';
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import * as z from "zod/v4";
@@ -13,6 +14,7 @@ export const windowSample = z.object({
 });
 
 export type CallEvent = {
+  detailId?: string;
   at: number;
   tool: string;
   projectId: string | null;
@@ -41,7 +43,7 @@ type StoredCall = Omit<CallEvent, "failed" | "compact" | "truncated"> & {
   truncated: number | null;
 };
 
-export const FILE = "mcp-calls.sqlite";
+export const FILE = MONITOR_FILE;
 const WEEK = 7 * 24 * 60 * 60 * 1000;
 const LIMIT = 10_000;
 const extraColumns = ["resultDigest", "omittedFiles", "omittedWarnings", "omittedEvidence", "shortened", "windowJson", "historyIntent", "traceJson"];
@@ -51,13 +53,14 @@ function columns(db: Database.Database) {
 }
 
 // Separate from project databases so monitoring never travels with a project backup or sync.
-export function recordCall(root: string, event: CallEvent): void {
+export function recordCall(root: string, event: CallEvent, snapshot?: () => unknown): void {
   try {
     mkdirSync(root, { recursive: true });
     const db = new Database(join(root, FILE), { timeout: 20 });
     try {
       db.pragma("journal_mode = WAL");
       db.pragma("synchronous = NORMAL");
+      db.pragma('foreign_keys = ON');
       db.transaction(() => {
         db.exec(`CREATE TABLE IF NOT EXISTS calls (
           id INTEGER PRIMARY KEY, at INTEGER NOT NULL, tool TEXT NOT NULL, projectId TEXT,
@@ -70,15 +73,20 @@ export function recordCall(root: string, event: CallEvent): void {
           if (!existing.has(name)) db.exec(`ALTER TABLE calls ADD COLUMN ${name} ${type}`);
         }
         db.exec("CREATE INDEX IF NOT EXISTS calls_history ON calls(projectId, historyIntent, at DESC, id DESC) WHERE historyIntent IS NOT NULL");
+        if (!existing.has('detailId')) db.exec('ALTER TABLE calls ADD COLUMN detailId TEXT');
+        let detailId: string | undefined;
+        if (snapshot && event.projectId && event.tool === 'project_context' && !event.failed) {
+          try { detailId = saveDetail(db,event.projectId,event.at,snapshot); } catch { /* preserve metrics */ }
+        }
         db.prepare(`INSERT INTO calls (at, tool, projectId, ms, failed, fingerprint, compact, tokens, truncated, returned,
-          resultDigest, omittedFiles, omittedWarnings, omittedEvidence, shortened, windowJson, historyIntent, traceJson)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+          resultDigest, omittedFiles, omittedWarnings, omittedEvidence, shortened, windowJson, historyIntent, traceJson,detailId)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
           event.at, event.tool, event.projectId, event.ms, Number(event.failed), event.fingerprint,
           event.compact === null ? null : Number(event.compact), event.tokens,
           event.truncated === null ? null : Number(event.truncated), event.returned,
           event.resultDigest ?? null, event.omittedFiles ?? null, event.omittedWarnings ?? null,
           event.omittedEvidence ?? null, event.shortened ?? null,
-          encode(windowSample, event.sample), event.historyIntent ?? null, encode(traceSchema, event.trace),
+          encode(windowSample, event.sample), event.historyIntent ?? null, encode(traceSchema, event.trace), detailId ?? null,
         );
         db.prepare("DELETE FROM calls WHERE at < ?").run(Date.now() - WEEK);
         db.prepare(`DELETE FROM calls WHERE id IN (
@@ -102,12 +110,14 @@ export function readCalls(root: string, since: number, projectId?: string): Call
     if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'calls'").get()) return [];
     const existing = columns(db);
     const extra = extraColumns.filter(name => existing.has(name));
+    if (existing.has('detailId')) extra.push('detailId');
     const rows = db.prepare<[number, string | null, string | null], StoredCall>(`
       SELECT at, tool, projectId, ms, failed, fingerprint, compact, tokens, truncated, returned${extra.map(name => ", " + name).join("")}
       FROM calls WHERE at >= ? AND (? IS NULL OR projectId = ?) ORDER BY at, id
     `).all(Math.max(since, Date.now() - WEEK), projectId ?? null, projectId ?? null);
-    return rows.map(({ windowJson, traceJson, historyIntent, ...row }) => ({
+    return rows.map(({ windowJson, traceJson, historyIntent, detailId, ...row }) => ({
       ...row,
+      ...(detailId ? {detailId} : {}),
       ...(historyIntent ? {historyIntent} : {}),
       ...decode("sample", windowSample, windowJson),
       ...decode("trace", traceSchema, traceJson),

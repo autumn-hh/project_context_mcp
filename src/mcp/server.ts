@@ -1,9 +1,12 @@
 #!/usr/bin/env node
-import { measureCall } from "../monitor/capture.js";
-import { markStage } from '../monitor/trace.js';
+import { eventIdSchema } from '../memory/event-receipts.js';
+import { indexWithRevisionCheck } from '../indexing/revision-check.js';
+import { measureCall, trackContextFiles } from "../monitor/capture.js";
+import { markStage, recordOpenedProject } from '../monitor/trace.js';
 import { sessionWindow } from '../context/session-window.js';
 import { WindowWatch, readRecovery } from '../context/window-watch.js';
 import { compactContext, intents } from '../context/compact-context.js';
+import { FileReuse } from '../context/file-reuse.js';
 import { withTaskActivity } from '../tasks/task-activity.js';
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -17,7 +20,8 @@ import { candidateReviewSchema } from "../memory/candidate-service.js";
 import { PACKAGE_VERSION } from "../shared/version.js";
 import { userMemoryScopeSchema, userMemorySourceKindSchema } from "../memory/user-memory-service.js";
 import { DEFAULT_WATCH_DEBOUNCE_MS } from "../indexing/watch-service.js";
-import { DEFAULT_CONTEXT_BUDGET_TOKENS } from "../context/context-service.js";
+import { DEFAULT_CONTEXT_BUDGET_TOKENS, estimateTokens } from "../context/context-service.js";
+import { partialFiles, partialHits, partialWarning, retrievalReady } from '../context/retrieval-readiness.js';
 import { briefCleanupResult, maintenancePolicySchema, retentionDaysSchema } from "../maintenance/storage-maintenance.js";
 import { withBriefProtection } from "../indexing/content-protection.js";
 import { taskQuerySchema } from "../tasks/task-query.js";
@@ -45,6 +49,7 @@ const checkpointSchema = {
   risks: z.array(z.string()).optional(),
 };
 const outputSchema = { result: z.unknown() };
+
 const MAX_TEXT_CONTENT_CHARS = 2_000;
 
 const developmentTools = new Set([
@@ -54,19 +59,26 @@ const developmentTools = new Set([
   "task_start", "task_checkpoint", "task_query", "task_history", "task_instruction", "task_reopen", "task_complete", "task_cancel",
 ]);
 
-export function createMcpServer({ legacyTools = false, development = false }: { legacyTools?: boolean; development?: boolean } = {}): McpServer {
-  if (legacyTools && development) throw new Error("Choose either --development-tools or --legacy-tools.");
+const dailyTools = new Set([...developmentTools].filter(name => ![
+  'project_list','project_health','project_index','project_definition','memory_list','task_instruction','task_reopen',
+].includes(name)));
+
+export function createMcpServer({ legacyTools = false, development = false, daily = false }: { legacyTools?: boolean; development?: boolean; daily?: boolean } = {}): McpServer {
+  if ([legacyTools,development,daily].filter(Boolean).length > 1) throw new Error('Choose one of --daily-tools, --development-tools or --legacy-tools.');
+  const allowedTools = daily ? dailyTools : development ? developmentTools : undefined;
   const recent = new Map<string, number>();
+  const fileReuse = new FileReuse();
   const pendingFinds = new Map<string, Promise<ReturnType<ProjectContextApp["findFiles"]>>>();
   let writesInProgress = 0;
   const server = new McpServer({ name: "project-context-mcp", version: PACKAGE_VERSION }, {
     instructions: "Start with storage_status and project_open mode=auto once per repository connection. Reuse the project ID. " +
-      "Start with project_context format=compact without a fixed budget. Pass taskId on retrieval when known. Follow next and check warnings. Never slice serialized JSON. " +
-      "Use project_find_files for missing paths and project_search for targeted excerpts. Verify Git state before releases. " +
+      "For non-trivial work resume the existing task or call task_start before the first project_context. Pass taskId on each retrieval. Simple questions need no task. " +
+      "Use project_context format=compact without a fixed budget. Follow next and check warnings. Never slice serialized JSON. " +
+      "Read ranked files first. Batch independent reads at line and relevant alsoLines, merging nearby ranges. Reuse unchanged excerpts. Use project_find_files for missing paths and project_search for targeted excerpts. Avoid repeating a complete query without changes. Verify Git state before releases. " +
       "Use task_query to resume existing work. Review memory candidates individually before accepting.",
   });
   const retrievalTask = z.string().regex(/^task_[a-f0-9]{32}$/).optional()
-    .describe('Optional current task for local metrics only. Does not change search results.');
+    .describe('Include from the first retrieval for task feedback. Optional, local metrics only. Does not change search results.');
   const windows = new WindowWatch();
   const register: McpServer["registerTool"] = (name, config, handler) => {
     const measured = (...args: unknown[]) => {
@@ -108,7 +120,7 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
       });
     };
     const tool = server.registerTool(name, config, measured as typeof handler);
-    if (development && !developmentTools.has(name)) tool.remove();
+    if (allowedTools && !allowedTools.has(name)) tool.remove();
     return tool;
   };
   register("project_search_enhanced", {
@@ -116,8 +128,9 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     inputSchema:{projectId:z.string(),taskId:retrievalTask,query:z.string().max(8000),limit:z.number().int().min(1).max(100).default(20)},
     annotations: { readOnlyHint: true, idempotentHint: true },
   },({projectId,query,limit})=>withApp(async app=>{
-    await app.ensureProjectReady(projectId);
-    markStage('ready');
+    if (await retrievalReady(app,projectId) === undefined) {
+      return {hits:await partialHits(app,projectId,query,limit),mode:'live',warning:partialWarning};
+    }
     const result = await searchWithEmbeddings(app,projectId,query,limit);
     markStage('search');
     return result;
@@ -126,7 +139,7 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     description:"Use a CLI-configured trusted local LSP server to find definitions within indexed project files. Coordinates are zero-based UTF-16.",outputSchema,
     inputSchema:{projectId:z.string(),path:z.string().min(1).max(2000),line:z.number().int().min(0),character:z.number().int().min(0)},
   },({projectId,path,line,character})=>withApp(async app=>{
-    await app.ensureProjectReady(projectId);
+    if (await retrievalReady(app,projectId) === undefined) throw new Error('Indexing. Retry definition lookup after indexing.');
     return lspDefinition(app,projectId,path,line,character);
   }));
 
@@ -147,12 +160,13 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
   });
 
   register("project_open", {
-    description: "Open and track a repository. fresh synchronizes by default, auto reuses recent tracking, fast schedules refresh with a clean baseline, verify checks file contents.",
+    description: "Open and track a repository. Default auto indexes in the background even on first open. Partial live results have limited coverage. Use fresh to wait for synchronization or verify to check file contents. fast needs a clean baseline for background refresh.",
     outputSchema,
-    inputSchema: { root: z.string().min(1), mode: z.enum(['fresh','auto','fast','verify']).default('fresh') },
+    inputSchema: { root: z.string().min(1), mode: z.enum(['fresh','auto','fast','verify']).default('auto') },
     annotations: { idempotentHint: true },
   }, ({ root, mode }, extra) => withApp(async (app) => {
     const project = await app.openProject(root);
+    recordOpenedProject(project.id);
     markStage('open');
     try {
       const preparation = await app.prepareProject(project.id, mode, {
@@ -314,11 +328,13 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
   }, () => withApp((app) => app.watchList()));
 
   register("project_index", {
-    description: "Incrementally index allowed text, code, configuration, and documentation files for a project.",
+    description: "Index allowed files. expectedRevision checks a clean Git worktree before and after a content scan, without attesting Git blobs.",
     outputSchema,
-    inputSchema: { projectId: z.string().min(1) },
+    inputSchema: { projectId: z.string().min(1), verifyContent: z.boolean().optional(),
+      expectedRevision: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i).optional() },
     annotations: { idempotentHint: true },
-  }, ({ projectId }, extra) => withApp((app) => app.index(projectId, {
+  }, ({ projectId, expectedRevision, verifyContent }, extra) => withApp((app) => indexWithRevisionCheck(app, projectId, expectedRevision, {
+    ...(verifyContent ? {verifyContent} : {}),
     signal: extra.signal,
     ...((extra._meta?.progressToken !== undefined) ? {
       onProgress: (progress) => extra.sendNotification({
@@ -343,8 +359,12 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId, query, limit }) => withApp(async (app) => {
-    const watch = await app.ensureProjectReady(projectId);
-    markStage('ready');
+    const watch = await retrievalReady(app,projectId);
+    if (watch === undefined) {
+      const files = await partialFiles(app,projectId,query,limit);
+      return { partial:true, warnings:[partialWarning], files:files.map(file => ({...file,
+        ranges:[{startLine:file.line,endLine:file.line}]})) };
+    }
     const find = async () => {
       const semantic = await semanticCodeHits(app, projectId, query);
       markStage('semantic');
@@ -379,8 +399,10 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ projectId, query, limit }) => withApp(async (app) => {
-    await app.ensureProjectReady(projectId);
-    markStage('ready');
+    if (await retrievalReady(app,projectId) === undefined) {
+      const hits = await partialHits(app,projectId,query,limit);
+      return new PartialSearch(hits);
+    }
     const hits = app.search(projectId, query, limit);
     markStage('search');
     return hits;
@@ -394,12 +416,13 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
       task: z.string().min(1),
       taskId: retrievalTask,
       format: z.enum(['compact','full']).optional(),
+      reuse: z.string().min(1).max(64).optional().describe('Compact only. For repeated queries send start, then reuse.id only if previous ranking retained. reuse.order uses 1-based positions: positive previous, negative current files. Missing order replaces all.'),
       relatedProjectIds: z.array(z.string().min(1)).max(3).default([]),
       intent: z.enum(intents).default('auto'),
       budgetTokens: z.number().int().min(500).max(100_000).optional().describe('Omit for adaptive compact budgets or 3000 in full mode. Set an explicit token cap to override.'),
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, ({ projectId, task, budgetTokens, format, relatedProjectIds, intent }, extra) => withApp(async (app) => {
+  }, ({ projectId, task, taskId, reuse, budgetTokens, format, relatedProjectIds, intent }, extra) => withApp(async (app) => {
     if (format === 'compact' || relatedProjectIds.length || intent !== 'auto') {
       if (format === 'full') throw new Error('Related projects and explicit intent require compact format.');
       const meta = extra._meta;
@@ -409,10 +432,29 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
       const bookmark = codex && budgetTokens === undefined && (intent === 'resume' || intent === 'auto')
         ? await readRecovery(app.storageRoot,projectId,meta?.threadId) : undefined;
       markStage('session');
-      return compactContext(app, [projectId,...relatedProjectIds], task, budgetTokens, intent, recent, usage, bookmark?.taskId);
+      const versions = reuse ? new Map<object,string>() : undefined;
+      const result = await compactContext(app, [projectId,...relatedProjectIds], task, budgetTokens, intent, recent, usage, bookmark?.taskId, versions,
+        process.env.PROJECT_CONTEXT_MULTI_GOAL === '1' ? 'C' : 'A');
+      if (!reuse || !versions) return result;
+      const binding = [extra.sessionId,meta?.threadId,taskId ?? (codex ? windows.taskFor(meta?.threadId,projectId) : undefined),task];
+      return trackContextFiles(fileReuse.encode(result,versions,reuse,binding),result.files,result.budget.usedTokens);
     }
-    await app.ensureProjectReady(projectId);
-    markStage('ready');
+    if (reuse) throw new Error('File reuse requires compact format.');
+    if (await retrievalReady(app,projectId) === undefined) {
+      const {id,name,rootPath,remoteUrl} = app.projects.get(projectId);
+      const relevant = await partialHits(app,projectId,task,12);
+      const budget = {requestedTokens:budgetTokens ?? DEFAULT_CONTEXT_BUDGET_TOKENS,usedTokens:0,truncated:false};
+      const result = {project:{id,name,rootPath,remoteUrl}, task, constraints:[], decisions:[], lessons:[],
+        userMemories:[], activeTasks:[], relevant, codeRelations:[], warnings:[partialWarning], budget};
+      const size = () => estimateTokens(JSON.stringify(result));
+      while (relevant.length && size()+5 > budget.requestedTokens) {
+        relevant.pop();
+        budget.truncated = true;
+      }
+      while (budget.usedTokens !== size()) budget.usedTokens = size();
+      if (budget.usedTokens > budget.requestedTokens) throw new Error('Shorten the task or increase budgetTokens.');
+      return result;
+    }
     const semantic = await semanticCodeHits(app, projectId, task);
     markStage('semantic');
     const context = app.context(projectId, task, budgetTokens, semantic);
@@ -444,6 +486,13 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     return app.memoryGraphNode(projectId, nodeId, { includeInactive, includeSummaries });
   }));
 
+  register("memory_lookup", {
+    description: "Look up a local memory event receipt by provider and ID, including the current memory status. Only keyed writes are covered.",
+    outputSchema,
+    inputSchema: { projectId: z.string().min(1), sourceKind: z.string().min(1), externalEventId: eventIdSchema },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, ({ projectId, sourceKind, externalEventId }) => withApp(app => app.lookupMemoryEvent(projectId, sourceKind, externalEventId)));
+
   register("memory_remember", {
     description: "Persist sourced memory. Optional knowledge declares entities, aliases and exact-quote relationships as pending proposals; it never auto-accepts relationships.",
     outputSchema,
@@ -458,6 +507,7 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
       scope: z.array(z.string()).default([]),
       sourceKind: z.string().min(1),
       sourceRef: z.string().optional(),
+      externalEventId: eventIdSchema.optional().describe('Retry the same payload with the same project, sourceKind and event ID to reuse its memory.'),
       supersedesId: z.string().optional(),
       knowledge: knowledgeDocumentSchema.optional(),
     },
@@ -472,6 +522,7 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     ...(args.reason ? { reason: args.reason } : {}),
     ...(args.confidence !== undefined ? { confidence: args.confidence } : {}),
     ...(args.sourceRef ? { sourceRef: args.sourceRef } : {}),
+    ...(args.externalEventId ? { externalEventId: args.externalEventId } : {}),
     ...(args.supersedesId ? { supersedesId: args.supersedesId } : {}),
     ...(args.knowledge ? { knowledge: args.knowledge } : {}),
   })));
@@ -553,9 +604,10 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
       projectId: z.string().min(1),
       status: memoryStatusSchema.default("active"),
       limit: z.number().int().min(1).max(200).default(50),
+      offset: z.number().int().nonnegative().default(0),
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, ({ projectId, status, limit }) => withApp((app) => app.memories(projectId, status, limit)));
+  }, ({ projectId, status, limit, offset }) => withApp((app) => app.memories(projectId, status, limit, offset)));
 
   register("memory_update_status", {
     description: "Move a memory to another lifecycle status such as stale, conflicted, rejected, or deleted.",
@@ -575,9 +627,10 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
       projectId: z.string().min(1),
       status: z.enum(["pending", "accepted", "rejected", "superseded"]).default("pending"),
       limit: z.number().int().min(1).max(200).default(50),
+      offset: z.number().int().nonnegative().default(0),
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, ({ projectId, status, limit }) => withApp((app) => app.candidates(projectId, status, limit)));
+  }, ({ projectId, status, limit, offset }) => withApp((app) => app.candidates(projectId, status, limit, offset)));
 
   register("memory_candidate_accept", {
     description: "Accept a reviewed candidate as sourced active memory. Optionally provide a stable type, title, and conclusion in review; the original candidate remains in the audit record.",
@@ -670,8 +723,9 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     inputSchema: { projectId: z.string().min(1), taskId: z.string().min(1), expectedRevision:z.number().int().min(0).optional() },
     annotations: { idempotentHint: true },
   }, ({ projectId, taskId, expectedRevision }) => withApp(async (app) => {
-    await app.watchFlush(projectId);
-    return app.completeTask(projectId, taskId, undefined, { source: "mcp", ...(expectedRevision !== undefined ? {expectedRevision} : {}) });
+    try { await app.watchFlush(projectId); } finally { markStage('flush'); }
+    try { return await app.completeTask(projectId, taskId, undefined, { source: "mcp", ...(expectedRevision !== undefined ? {expectedRevision} : {}) }); }
+    finally { markStage('finish'); }
   }));
 
   register('task_reopen', {
@@ -687,8 +741,9 @@ export function createMcpServer({ legacyTools = false, development = false }: { 
     inputSchema: { projectId: z.string().min(1), taskId: z.string().min(1), expectedRevision:z.number().int().min(0).optional() },
     annotations: { destructiveHint: true, idempotentHint: true },
   }, ({ projectId, taskId, expectedRevision }) => withApp(async (app) => {
-    await app.watchFlush(projectId);
-    return app.cancelTask(projectId, taskId, { source: "mcp", ...(expectedRevision !== undefined ? {expectedRevision} : {}) });
+    try { await app.watchFlush(projectId); } finally { markStage('flush'); }
+    try { return await app.cancelTask(projectId, taskId, { source: "mcp", ...(expectedRevision !== undefined ? {expectedRevision} : {}) }); }
+    finally { markStage('finish'); }
   }));
 
   register("project_health", {
@@ -871,12 +926,26 @@ function inboxHint(app: ProjectContextApp, projectId: string, taskId?: string) {
     note: "Session-bound work is delivered separately. Claim project queue work with your stable workerId." } } : {};
 }
 
+// Preserve the search array contract, even when the live scan has no hits.
+class PartialSearch {
+  constructor(readonly hits: Awaited<ReturnType<typeof partialHits>>) {}
+}
+
 async function withApp(callback: (app: ProjectContextApp) => unknown | Promise<unknown>) {
   let app: ProjectContextApp | undefined;
   try {
     app = await ProjectContextApp.create();
     markStage('app');
-    return response(await callback(app));
+    const value = await callback(app);
+    const started = performance.now();
+    try {
+      if (value instanceof PartialSearch) {
+        const result = response(value.hits);
+        result.content.unshift({type:'text',text:partialWarning});
+        return {...result, structuredContent:{result:value.hits,partial:true,warnings:[partialWarning]}};
+      }
+      return response(value);
+    } finally { markStage('serialize', started); }
   } catch (error) {
     return errorResponse(error);
   } finally {
@@ -888,10 +957,21 @@ function contextPreview(value: unknown) {
   if (!isRecord(value) || !isRecord(value.budget) || !Array.isArray(value.warnings)) return;
   const files = Array.isArray(value.files) ? value.files : Array.isArray(value.relevant)
     ? value.relevant.filter(h => h.kind !== 'memory').map(h => ({path:h.source,line:h.startLine})) : [];
-  const summary = { structuredContentAvailable:true, files:[] as unknown[], warnings:value.warningCount ?? value.warnings.length,
-    truncated:value.budget.truncated, next:value.next ?? 'Read structuredContent.result' };
+  const order = isRecord(value.reuse) && Array.isArray(value.reuse.order) ? value.reuse.order : undefined;
+  const { usedTokens, requestedTokens, truncated, shortened } = value.budget;
+  const summary = {
+    usedTokens, requestedTokens, elapsedMs: isRecord(value.metrics) ? value.metrics.elapsedMs : undefined,
+    fileCount: order?.length ?? files.length, reused: order?.filter(rank => rank > 0).length,
+    warnings: value.warningCount ?? value.warnings.length, truncated, shortened,
+    files: [] as { path: string; line?: number }[], structuredContentAvailable: true,
+    next: order ? 'Read structuredContent.result and reconstruct files using reuse.order.'
+      : value.next ?? 'Read structuredContent.result',
+  };
+  // Never duplicate excerpts in the text channel, even when they fit.
+  if (JSON.stringify(summary).length > 500) summary.next = 'Read structuredContent.result';
   for (const file of files.slice(0,4)) {
-    summary.files.push(file);
+    if (!isRecord(file) || typeof file.path !== 'string') continue;
+    summary.files.push({ path: file.path, ...(typeof file.line === 'number' ? { line: file.line } : {}) });
     if (JSON.stringify(summary).length > 500) summary.files.pop();
   }
   return JSON.stringify(summary);
@@ -950,7 +1030,7 @@ function errorResponse(error: unknown) {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  const server = createMcpServer({ legacyTools: args.includes("--legacy-tools"), development: args.includes("--development-tools") });
+  const server = createMcpServer({ legacyTools: args.includes("--legacy-tools"), development: args.includes("--development-tools"), daily: args.includes('--daily-tools') });
   await server.connect(new StdioServerTransport());
   console.error("Project Context MCP server running on stdio");
   void reportStoppedServers();

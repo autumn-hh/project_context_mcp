@@ -6,6 +6,7 @@ import { buildProjectContext } from "../src/context/context-service.js";
 import { replaceItemNgrams } from "../src/search/ngram-index.js";
 import type { ProjectRecord } from "../src/projects/project-service.js";
 import { recallMemories } from "../src/memory/recall-service.js";
+import { retrievalDetail, withTrace } from '../src/monitor/trace.js';
 
 const project: ProjectRecord = {
   id: "prj_fixture", name: "Memory fixture", rootPath: "/fixture", remoteUrl: null,
@@ -109,6 +110,57 @@ describe("local memory context recall", () => {
     expect(JSON.stringify(context)).not.toContain(wrong.id);
   });
 
+  it('recovers scoped decisions from indexed evidence without authorizing peers', () => {
+    const expected = memory({title:'compact 自动预算动态预读',scope:['guide.md']});
+    const peer = memory({title:'其他决策',scope:['guide.md']});
+    chunk('guide','guide.md','compact 模式支持自动预算');
+    const trace = {};
+    const result = withTrace(trace, () => buildProjectContext(db, project, '组装预算如何动态调整', 10000));
+    expect(result.decisions.map(m => m.id)).toEqual([expected.id]);
+    expect(result.relevant.some(h => h.source === 'guide.md')).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(peer.id);
+    expect(retrievalDetail(trace)).toMatchObject({scopeRecovered:1, selectedMemories:1, addedFiles:1});
+  });
+
+  it('respects explicit paths even when a root file matches the search', () => {
+    const root = memory({scope:['guide.md']});
+    chunk('root','guide.md','backup retention');
+    const ids = (path:string) => buildProjectContext(db,project,'backup retention '+path).decisions.map(m=>m.id);
+    expect(ids('./guide.md')).toContain(root.id);
+    expect(ids('docs/guide.md')).not.toContain(root.id);
+    expect(ids('src/other.ts')).not.toContain(root.id);
+  });
+
+  it('requires independent concepts to recover a paraphrase from English code', () => {
+    const target = memory({title:'订单支付状态变更',scope:['src/sales.ts']});
+    const ids = () => buildProjectContext(db,project,'订单支付状态如何检查').decisions.map(m=>m.id);
+    chunk('synonyms','src/sales.ts','payStatus paymentStatus');
+    expect(ids()).not.toContain(target.id);
+    chunk('two','src/sales.ts','order paymentStatus');
+    expect(ids()).toContain(target.id);
+  });
+
+  it('drops generic Web-only decisions for descriptive queries but retains global constraints', () => {
+    const noise = memory({ title:'Web',content:'Typography' });
+    const rule = memory({type:'constraint',title:'Web',content:'Use local configuration'});
+    const result = buildProjectContext(db,project,'Web 详情采集多久过期');
+    expect(result.decisions.map(m => m.id)).not.toContain(noise.id);
+    expect(result.constraints.map(m => m.id)).toContain(rule.id);
+    expect(buildProjectContext(db,project,'Web').decisions.map(m => m.id)).toContain(noise.id);
+  });
+
+  it('uses indexed directory evidence only within boundaries, respecting explicit paths', () => {
+    const title = '本地采用有界记忆召回与保守去重';
+    const item = memory({title,scope:['src/ledger']});
+    chunk('wrong','src/ledger-old/pay.ts','记忆 召回');
+    chunk('unrelated','src/ledger/other.ts','irrelevant');
+    const ids = (task:string) => buildProjectContext(db,project,task).decisions.map(m=>m.id);
+    expect(ids(title)).not.toContain(item.id);
+    chunk('right','src/ledger/entry.ts','记忆 召回');
+    expect(ids(title)).toContain(item.id);
+    expect(ids(title+' src/ledger-old/pay.ts')).not.toContain(item.id);
+  });
+
   it("matches directory scope to a source descendant but not a sibling prefix", () => {
     const right = memory({ scope: ["src/storage"] });
     const wrong = memory({ scope: ["src/store"] });
@@ -153,6 +205,7 @@ describe("local memory context recall", () => {
       sourceKind: "tool", sourceRef: "task:task_auth", scope: ["src/auth.ts"],
     });
     expect(buildProjectContext(db, project, "回顾任务 task_auth").lessons.map((item) => item.id)).toEqual([summary.id]);
+    expect(JSON.stringify(buildProjectContext(db, project, "查看 task_auth 的实现"))).not.toContain(summary.id);
     expect(JSON.stringify(buildProjectContext(db, project, "Authentication rollout"))).not.toContain(summary.id);
     expect(JSON.stringify(buildProjectContext(db, project, "回顾任务 task_other"))).not.toContain(summary.id);
   });

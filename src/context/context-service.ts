@@ -1,5 +1,7 @@
 import type { SqliteDatabase } from "../storage/database.js";
-import { markStage } from '../monitor/trace.js';
+import { markStage, recordRetrieval } from '../monitor/trace.js';
+import { recoverScopedHit } from './scoped-recovery.js';
+import { fileLimit, retrievalHints } from './retrieval-hints.js';
 import type { ProjectRecord } from "../projects/project-service.js";
 import { getMemory, type MemoryRecord } from "../memory/memory-service.js";
 import { listTasks, type TaskRecord } from "../tasks/task-service.js";
@@ -7,7 +9,7 @@ import { rankFiles } from "../search/file-search.js";
 import { readSearchRankingSync } from "../search/search-ranking.js";
 import { searchProject, type SearchHit } from "../search/search-service.js";
 import type { UserMemoryRecord } from "../memory/user-memory-service.js";
-import { taskOverlap, taskTokens as tokens } from "../shared/task-relevance.js";
+import { mentionedTaskIds, taskOverlap, taskTokens as tokens } from "../shared/task-relevance.js";
 import { recallMemories } from "../memory/recall-service.js";
 import { relatedGraphMemories, type GraphMemoryRecall } from "../memory/graph-service.js";
 import { contentMatchesTask, findContentRelations } from "../memory/content-relations.js";
@@ -85,16 +87,24 @@ export function collectProjectContext(
   budgetTokens = DEFAULT_CONTEXT_BUDGET_TOKENS,
   userMemories: UserMemoryRecord[] = [],
   semantic: SearchHit[] = [],
+  options: {before?: string} = {},
 ) {
   // Search code and knowledge independently so code hits cannot consume the
   // memory quota. Repository paths require indexed source evidence; explicit
   // external application identities are handled separately below.
-  const recallSummaries = /task_[a-z0-9]+|(?:回顾|复盘|恢复|继续).{0,30}(?:任务|工作)|(?:review|recap|resume|continue)\s+(?:the\s+)?(?:task|work)/iu.test(task);
+  const explicitIds = mentionedTaskIds(task);
+  // Imported summaries can have short source references. Only resolve them on explicit review.
+  if (!explicitIds.length) {
+    const legacy = task.match(/(?:回顾任务|复盘任务|\b(?:review|recap)\s+task)\s*(task_[a-z0-9]+)\b/iu)?.[1];
+    if (legacy) explicitIds.push(legacy);
+  }
+  const recallSummaries = explicitIds.length > 0 || /(?:回顾|复盘|恢复|继续).{0,30}(?:任务|工作)|(?:review|recap|resume|continue)\s+(?:the\s+)?(?:task|work)/iu.test(task);
   const ranking = readSearchRankingSync(project.rootPath);
   const searched = searchProject(db, task, SEARCH_HIT_CANDIDATE_LIMIT, ranking, {
     excludeTaskSummaries: !recallSummaries,
   });
   const codeHits = searched.filter((hit) => hit.kind !== "memory");
+  const initialPaths = new Set(codeHits.map(hit => hit.source).filter(Boolean));
   markStage('search');
   const applications=applicationTargets(db,task);
   // Reviewed entity evidence can establish an external application identity,
@@ -104,9 +114,27 @@ export function collectProjectContext(
   for(const {memory,evidence} of entityMatches.items) {
     for(const app of applicationIdentities(memory)) if(app.name===normalizeScopeText(evidence.name)) applications.names.add(app.name);
   }
-  const accepts = (memory: MemoryRecord): boolean => memory.type === "task-summary"
-    ? recallSummaries && summaryMatches(memory, task)
-    : scopeMatches(memory, task, codeHits, entityEvidence.get(memory.id), applications.names);
+  const rejected = new Set<string>();
+  const recovered = new Map<string, SearchHit>();
+  const taskTokens = tokens(task);
+  const pending = searched.filter(hit => hit.kind === 'memory')
+    .map(hit => getMemory(db, hit.id))
+    .filter(memory => memory.type !== 'task-summary' && !applicationIdentities(memory).length &&
+      !scopeMatches(memory, task, codeHits, entityEvidence.get(memory.id), applications.names))
+    .map(memory => ({memory, overlap: taskOverlap(taskTokens, memory.title)}))
+    .sort((a,b) => b.overlap - a.overlap);
+  for (const {memory} of pending.slice(0, 3)) {
+    const source = recoverScopedHit(db, task, memory);
+    if (source && scopeMatches(memory, task, [source], undefined, applications.names)) recovered.set(memory.id, source);
+  }
+  // Never let a recovered file authorize other memories sharing the same scope.
+  const accepts = (memory: MemoryRecord): boolean => {
+    if (memory.type === 'task-summary') return recallSummaries && summaryMatches(memory, task, explicitIds);
+    if (scopeMatches(memory, task, codeHits, entityEvidence.get(memory.id), applications.names)) return true;
+    if (recovered.has(memory.id)) return true;
+    rejected.add(memory.id);
+    return false;
+  };
   const recalled = recallMemories(db, task, { includeTaskSummaries: recallSummaries, accepts });
   const memoryScores = new Map(recalled.map(({ memory, score }) => [memory.id, score]));
   const recallEvidence = new Map(recalled.map(({ memory, matchedTerms, channels }) => [memory.id, {matchedTerms,channels}]));
@@ -124,7 +152,7 @@ export function collectProjectContext(
         channels:[...(evidence?.channels??[]),'application-identity']});
     }
   }
-  for (const taskId of task.match(/task_[a-z0-9]+/giu) ?? []) {
+  for (const taskId of explicitIds) {
     const ids = db.prepare(`
       SELECT id FROM memories WHERE status = 'active' AND type = 'task-summary' AND source_ref = ?
       ORDER BY updated_at DESC LIMIT 4
@@ -171,18 +199,28 @@ export function collectProjectContext(
     ...(recallEvidence.has(memory.id) ? { recall:recallEvidence.get(memory.id)! } : {}),
     ...(entityEvidence.has(memory.id) ? { entityRecall: entityEvidence.get(memory.id)! } : {}),
   }));
-  const taskTokens = tokens(task);
   // Scope checks and tokenization are invariant for this request. Avoid repeating
   // them in every comparator and again for each category after grouping.
   const scores = new Map<string,number>();
   const scoreAccepted = (memory: MemoryRecord): number => {
     if (memory.type === "task-summary") {
-      return recallSummaries && summaryMatches(memory, task) ? 100 : Number.NEGATIVE_INFINITY;
+      return recallSummaries && summaryMatches(memory, task, explicitIds) ? 100 : Number.NEGATIVE_INFINITY;
     }
     return (memoryScores.get(memory.id) ?? 0) * 100 + (memory.scope.length ? 1 : 0)
       + taskOverlap(taskTokens, `${memory.title} ${memory.content} ${memory.scope.join(" ")}`);
   };
-  const accepted = memories.filter(accepts);
+  const descriptiveQuery = /[一-龥]{4}/.test(task);
+  const accepted = memories.filter(memory => {
+    if (!accepts(memory)) return false;
+    if (!descriptiveQuery || memory.type === 'constraint' || memory.type === 'task-summary'
+      || memory.entityRecall || memory.graphRecall || applications.ids.includes(memory.id)) return true;
+    // Preserve short queries and scoped evidence. A lone generic term in a
+    // global note is weak evidence for a longer conversational request.
+    const matched = memory.recall?.matchedTerms ?? [];
+    if (!memory.scope.length && taskTokens.length >= 6 && matched.length === 1 &&
+        /^(记忆|检索|本地|配置|用户|关联|来源|知识|数据|windows)$/i.test(matched[0]!)) return false;
+    return !matched.length || matched.some(term => !/^(web|ui|api|mcp)$/i.test(term));
+  });
   for (const memory of accepted) scores.set(memory.id,scoreAccepted(memory));
   const rankMemory = (memory: MemoryRecord) => scores.get(memory.id)!;
   const ranked = groupIdenticalMemories(accepted.sort((a, b) => (
@@ -217,7 +255,9 @@ export function collectProjectContext(
   if (entityMatches.truncated) warnings.push("Entity recall reached its bounded inventory or result limit; some confirmed knowledge was omitted. Use the entity graph to inspect it.");
   // Expanded matches inform code navigation only, after all memory scope checks.
   markStage('memory');
-  const files = rankFiles(db, task, codeHits, SEARCH_HIT_CANDIDATE_LIMIT, ranking, semantic).ranked;
+  const hints = retrievalHints(db, task, ranked.filter(m => relevantMemoryIds.has(m.id)), options.before);
+  const files = rankFiles(db, task, options.before ? codeHits : [...codeHits, ...recovered.values()],
+    fileLimit(task,budgetTokens), ranking, semantic, hints).ranked;
   markStage('search');
   const context: ProjectContext = {
     project: { id: project.id, name: project.name, rootPath: project.rootPath, remoteUrl: project.remoteUrl },
@@ -228,7 +268,7 @@ export function collectProjectContext(
     decisions: ranked.filter((memory) => memory.type === "decision" && rankMemory(memory) > 0).slice(0, 15),
     lessons: ranked.filter(
       (memory) => (memory.type === "lesson" || memory.type === "issue"
-        || (memory.type === "task-summary" && recallSummaries && summaryMatches(memory, task)))
+        || (memory.type === "task-summary" && recallSummaries && summaryMatches(memory, task, explicitIds)))
         && rankMemory(memory) > 0,
     ).slice(0, 10),
     userMemories: rankUserMemories(userMemories, task).slice(0, 50),
@@ -255,6 +295,10 @@ export function collectProjectContext(
   ].sort((a, b) => b.score - a.score).slice(0, SEARCH_HIT_CANDIDATE_LIMIT);
   markStage('memory');
   context.codeRelations = relatedCode(db, files.flatMap(file => file.hits));
+  const selected = [...selectedIds, ...context.relevant.filter(hit => hit.kind === 'memory').map(hit => hit.id)];
+  recordRetrieval({initialFiles: initialPaths.size, addedFiles: files.filter(file => !initialPaths.has(file.path)).length,
+    scopeRejected: rejected.size, scopeRecovered: selected.filter(id => recovered.has(id)).length,
+    selectedMemories: selected.length});
   markStage('relations');
   return { context, files };
 }
@@ -410,7 +454,7 @@ export function scopeMatches(memory: MemoryRecord, task: string, relevant: Searc
   if(identities.length && targetApplications.size && !identities.some(app=>targetApplications.has(app.name))) return false;
   const normalizedTask = normalizeScopeText(task);
   const taskTokens = tokens(task);
-  const explicitPaths = normalizedTask.match(/(?:[a-z]:)?(?:[\p{L}\p{N}_@.$~+-]+\/)+[\p{L}\p{N}_@.$~+-]+/gu) ?? [];
+  const explicitPaths = normalizedTask.match(/(?:[a-z]:\/|\/)?(?:[\p{L}\p{N}_@.$~+-]+\/)+[\p{L}\p{N}_@.$~+-]+/gu) ?? [];
   return memory.scope.some((scope) => {
     const normalizedScope = normalizeScopeText(scope);
     if (!normalizedScope) return false;
@@ -421,8 +465,9 @@ export function scopeMatches(memory: MemoryRecord, task: string, relevant: Searc
     }
     // An explicit file/directory target takes precedence over fuzzy word matches
     // and incidental search hits. "src/storagex" is not inside "src/storage".
-    if (normalizedScope.includes("/") && explicitPaths.length) {
-      return explicitPaths.some((path) => pathMatchesScope(path, normalizedScope));
+    if (explicitPaths.length && (normalizedScope.includes('/') || /\.[a-z0-9]+$/u.test(normalizedScope)
+        || relevant.some(hit => hit.kind !== 'memory' && hit.source && normalizeScopeText(hit.source).startsWith(normalizedScope + '/')))) {
+      return explicitPaths.some(path => pathMatchesScope(path, normalizedScope));
     }
     if (!normalizedScope.includes("/") && taskTokens.includes(normalizedScope)) return true;
     const identifier=normalizedScope.split('/').at(-1)!;
@@ -448,8 +493,8 @@ function pathMatchesScope(path: string, scope: string): boolean {
   const target = scope.replace(/^\.\//u, "").replace(/\/+$/u, "");
   if (!source || !target) return false;
   return source === target || source.startsWith(`${target}/`)
-    || source.endsWith(`/${target}`) || source.includes(`/${target}/`)
-    || target.endsWith(`/${source}`);
+    || (/^(?:[a-z]:)?\//u.test(source) && (source.endsWith(`/${target}`) || source.includes(`/${target}/`)))
+    || (/^(?:[a-z]:)?\//u.test(target) && target.endsWith(`/${source}`));
 }
 
 function groupIdenticalMemories(memories: ContextMemory[]): ContextMemory[] {
@@ -488,8 +533,7 @@ function rankTasks(tasks: TaskRecord[], taskTokens: string[]): TaskRecord[] {
   return tasks.sort((a, b) => score(b) - score(a) || b.updatedAt.localeCompare(a.updatedAt));
 }
 
-function summaryMatches(memory: MemoryRecord, task: string): boolean {
-  const explicitIds = task.match(/task_[a-z0-9]+/giu) ?? [];
+function summaryMatches(memory: MemoryRecord, task: string, explicitIds: string[]): boolean {
   if (explicitIds.length) return explicitIds.some((id) => memory.sourceRef === `task:${id}`);
   const title = memory.title.replace(/^Review task-summary from task:\s*/iu, "").toLowerCase();
   if (title.length >= 12 && task.toLowerCase().includes(title)) return true;

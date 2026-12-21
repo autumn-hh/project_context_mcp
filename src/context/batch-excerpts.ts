@@ -1,3 +1,7 @@
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { relative, resolve } from 'node:path';
+import { isSensitivePath, redactLikelySecretLines } from '../indexing/file-policy.js';
+import { sha256 } from '../shared/ids.js';
 import type { SqliteDatabase } from '../storage/database.js';
 import { estimateTokens } from './context-service.js';
 
@@ -7,7 +11,7 @@ const limits = new Map([['explain',2],['debug',3],['modify',4],['develop',5],['i
 
 // Read only indexed, redacted code. Anchor at the primary hit and fold nearby hits
 // into the same window, including those across a chunk boundary.
-export function batchExcerpts(db: SqliteDatabase, files: Rank[], intent: string) {
+export function indexedExcerpts(db: SqliteDatabase, files: Rank[], intent: string) {
   const excerpts = new Map<string,Excerpt>();
   const limit = limits.get(intent);
   if (!limit || !files.length) return excerpts;
@@ -37,6 +41,49 @@ export function batchExcerpts(db: SqliteDatabase, files: Rank[], intent: string)
     }
   }
   return excerpts;
+}
+
+// Match the indexer's UTF-8, secret masking and CRLF chunk normalization. Only
+// return the indexed excerpt. A stale or unreadable file still keeps its anchor.
+function matchesDisk(root: string, path: string, hash: string, excerpt: Excerpt) {
+  if (!root || !hash || isSensitivePath(path) || path.includes(':') || path.split(/[\\/]/).some(s=>!s || s==='.' || s==='..')) return false;
+  const canonicalRoot = realpathSync.native(root);
+  const target = resolve(canonicalRoot,path);
+  if (relative(target,realpathSync.native(target)) || !lstatSync(target).isFile()) return false;
+  const fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd);
+    if (!before.isFile() || before.size > 1_000_000) return false;
+    const bytes = Buffer.allocUnsafe(before.size);
+    if (readSync(fd,bytes,0,bytes.length,0)!==bytes.length || bytes.includes(0)) return false;
+    const content = redactLikelySecretLines(bytes.toString('utf8')).content;
+    if (sha256(content)!==hash || content.split(/\r?\n/,excerpt.endLine).slice(excerpt.startLine-1).join('\n')!==excerpt.content) return false;
+    const after = lstatSync(target);
+    return after.isFile() && before.dev===after.dev && before.ino===after.ino && before.size===after.size
+      && before.mtimeMs===after.mtimeMs && before.ctimeMs===after.ctimeMs;
+  } finally { closeSync(fd); }
+}
+
+// SQLite is closed before packing. Capture hashes here but defer disk I/O until
+// the caller actually requests a candidate after budget and warning checks.
+export function batchExcerpts(db: SqliteDatabase, files: Rank[], intent: string, root: string,
+  stats?: {checked:number; rejected:number}) {
+  const candidates = indexedExcerpts(db,files,intent);
+  const hashes = new Map<string,string>();
+  if (candidates.size) {
+    const lookup = db.prepare<[string], {content_hash:string}>('SELECT content_hash FROM sources WHERE path=?');
+    for (const path of candidates.keys()) hashes.set(path,lookup.get(path)?.content_hash ?? '');
+  }
+  return {get(path:string) {
+    const excerpt = candidates.get(path);
+    if (!excerpt) return;
+    if (stats) stats.checked++;
+    try {
+      if (matchesDisk(root,path,hashes.get(path)!,excerpt)) return excerpt;
+    } catch { /* A checkout, rename or deletion can race context assembly. */ }
+    if (stats) stats.rejected++;
+    return undefined;
+  }};
 }
 
 type FileHit = {projectId:string; [key:string]:unknown};

@@ -1,7 +1,9 @@
 import { loadGlobalConfig } from "../config/paths.js";
 import { monitorEnabled } from "../monitor/capture.js";
+import { detailSession } from '../monitor/details.js';
 import { readCalls } from "../monitor/store.js";
 import { monitorReport } from "../monitor/report.js";
+import { codexUsage } from "../monitor/usage.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -191,6 +193,26 @@ async function routeRequest(
     }
     if (!authenticated(request, sessionToken, cookieName)) {
       sendJson(response, 401, { code: "AUTHENTICATION_REQUIRED", message: "Open the UI using the current launch address." });
+      return;
+    }
+
+    if (request.method === 'POST' && url.pathname === '/api/monitor/details') {
+      const input = z.object({ projectId: z.string().regex(/^prj_[a-f0-9]{32}$/),
+        enabled: z.boolean().optional(), id: z.uuid().optional() }).strict().parse(await readJsonBody(request));
+      const {storageRoot} = await loadGlobalConfig();
+      sendJson(response, 200, detailSession(storageRoot,input.projectId,input.enabled,input.id));
+      return;
+    }
+
+    if (request.method === "GET" && url.pathname === "/api/monitor/usage") {
+      const hours = Number(z.enum(["1", "24", "168"]).parse(url.searchParams.get("hours") ?? "24"));
+      const id = url.searchParams.get("projectId");
+      let root: string | undefined;
+      if (id) {
+        const app = await ProjectContextApp.create({ initializeProjects: false });
+        try { root = app.projects.get(id).rootPath; } finally { app.close(); }
+      }
+      sendJson(response, 200, await codexUsage(hours, root));
       return;
     }
 

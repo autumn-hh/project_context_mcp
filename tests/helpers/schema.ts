@@ -6,6 +6,7 @@ import type { SqliteDatabase } from "../../src/storage/database.js";
  */
 export function restoreSchema10Ngrams(db: SqliteDatabase): void {
   db.exec(`
+    DROP TABLE IF EXISTS memory_event_receipts;
     DROP VIEW IF EXISTS search_ngrams;
     DROP TABLE IF EXISTS search_terms;
     DROP TABLE IF EXISTS search_items;

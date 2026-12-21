@@ -464,7 +464,7 @@ Update the calls in your client configuration and reconnect the stdio server to 
 | `project_unarchive` | `project_archive` with `archived: false` |
 | `sync_push`, `sync_pull` | `sync_transfer` with `direction: "push"` or `"pull"` |
 
-## MCP Tools (51, local stdio)
+## MCP Tools (52, local stdio)
 
 Use `--development-tools` for an optional 23-tool development profile. See the [tool guide in Chinese](docs/mcp-tool-guide.md) for workflows and profile differences.
 
@@ -480,7 +480,7 @@ Use `--development-tools` for an optional 23-tool development profile. See the [
 - `project_watch`
 - `project_doctor`, `project_backup`, `project_backup_encrypted`, `project_export`
 - `project_storage`, `project_cleanup`, `project_maintenance_configure`
-- `memory_remember`, `memory_list`, `memory_update_status`
+- `memory_remember`, `memory_list`, `memory_lookup`, `memory_update_status`
 - `memory_graph`, `memory_graph_node`
 - `memory_knowledge`: list, propose and explicitly review local entities, aliases and relationships with original quotations. The memory graph includes an entity review form; accepted aliases can contribute to task context. No additional service or model dependency is required. See [memory graph](docs/memory-graph.md).
 - `memory_candidates`, `memory_candidate_accept`, `memory_candidate_reject`

@@ -253,12 +253,25 @@ async function rebuildKind(
   }
 }
 
+// Keep the common full batch prepared per connection. A single named binding
+// supplies the same item to every term, including the final partial batch.
+function prepareTerms(db: SqliteDatabase, size: number) {
+  const values = Array(size).fill("(?, @item)").join(", ");
+  return db.prepare(`INSERT OR IGNORE INTO search_terms (term, item) VALUES ${values}`);
+}
+
+const fullBatches = new WeakMap<SqliteDatabase, ReturnType<typeof prepareTerms>>();
+
 function insertTerms(db: SqliteDatabase, item: number, terms: string[]): void {
   for (let offset = 0; offset < terms.length; offset += INSERT_BATCH_SIZE) {
     const batch = terms.slice(offset, offset + INSERT_BATCH_SIZE);
-    const values = batch.map(() => "(?, ?)").join(", ");
-    const parameters = batch.flatMap((term) => [term, item]);
-    db.prepare(`INSERT OR IGNORE INTO search_terms (term, item) VALUES ${values}`).run(...parameters);
+    const full = batch.length === INSERT_BATCH_SIZE;
+    let statement = full ? fullBatches.get(db) : undefined;
+    if (!statement) {
+      statement = prepareTerms(db, batch.length);
+      if (full) fullBatches.set(db, statement);
+    }
+    statement.run({ item }, ...batch);
   }
 }
 

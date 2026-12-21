@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { markStage } from "../monitor/trace.js";
 import { hostname } from "node:os";
 import type { SqliteDatabase } from "../storage/database.js";
 import { ProjectContextError } from "../shared/errors.js";
@@ -101,7 +102,9 @@ export async function withIndexLease<T>(
   db: SqliteDatabase, signal: AbortSignal | undefined, work: (runId: string) => Promise<T>,
 ): Promise<T> {
   const runId = createId("idx");
-  await acquireIndexLease(db, runId, signal);
+  const started = performance.now();
+  try { await acquireIndexLease(db, runId, signal); }
+  finally { markStage('lease', started); }
   const renewal = setInterval(() => {
     try { renewIndexLease(db); } catch { /* retried at the next interval; expiry only lets another process start */ }
   }, INDEX_LEASE_RENEW_MS);

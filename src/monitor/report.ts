@@ -1,5 +1,6 @@
 import type { CallEvent } from "./store.js";
 import type { CallTrace } from "./trace.js";
+import { taskFeedback } from "./feedback.js";
 
 export const REPEAT_WINDOW_MS = 5 * 60_000;
 const BUCKETS = 24;
@@ -50,6 +51,8 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
   const contextTasks = new Set<string>();
   let linkedQueries = 0, timedCalls = 0;
   let omittedRules = 0;
+  const reuse = {samples:0, requests:0, hits:0, files:0, savedTokens:0};
+  const liveFallback = {calls:0, hits:0};
   let slowest: { tool: string; ms: number; phase: NonNullable<Phase> } | null = null;
   const budgets = new Map<string, { source: string; calls: number; cuts: number }>();
 
@@ -79,7 +82,7 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
         if (compact && !comparison && truncated != null && event.shortened != null) {
           quality.first++;
           bucket.first++;
-          if (!truncated && event.shortened === 0) {
+          if (!truncated && event.shortened === 0 && !event.trace?.liveFallback) {
             quality.complete++;
             bucket.complete++;
           }
@@ -93,6 +96,10 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
       latest.set(key, event);
     }
     if (!bucket) continue;
+    if (!failed && event.trace?.liveFallback) {
+      liveFallback.calls++;
+      if (event.trace.liveFallback === 'hit') liveFallback.hits++;
+    }
     const { taskHash, budgetSource, stages } = event.trace ?? {};
     const phase = longestStage(stages);
     if (phase) {
@@ -139,6 +146,16 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
         }
       }
       if (compact) {
+        const trace = event.trace;
+        if (trace?.reuseSavedTokens != null && trace.reuseRequested != null && trace.reuseFiles != null) {
+          reuse.samples++;
+          reuse.savedTokens += trace.reuseSavedTokens;
+          if (trace.reuseRequested) {
+            reuse.requests++;
+            if (trace.reuseFiles > 0) reuse.hits++;
+            reuse.files += trace.reuseFiles;
+          }
+        }
         omittedRules += event.trace?.omittedRules ?? 0;
         counts.compact++;
         latestCompact = event;
@@ -162,6 +179,7 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
       }
     }
     recent.push({ at, tool, projectId, ms, failed, repeat, comparison, compact, tokens, truncated, returned,
+      ...(event.detailId ? {detailId:event.detailId} : {}),
       phase, budgetSource: budgetSource ?? null, taskLinked,
       omittedFiles: omittedFiles ?? null, omittedWarnings: omittedWarnings ?? null,
       omittedEvidence: omittedEvidence ?? null, shortened: shortened ?? null });
@@ -177,6 +195,9 @@ export function monitorReport(events: CallEvent[], hours: number, now: number, e
     projectId: latestCompact.projectId, at: latestCompact.at } : null;
   efficiency.cuts = counts.truncated;
   const diagnostics = { omittedRules, timedCalls, slowest, linkedQueries, linkedTasks: linkedTasks.size, contextTasks: contextTasks.size,
+    feedback: taskFeedback(events.filter(event => event.at >= start && event.at <= now)),
+    ...(reuse.samples ? {reuse} : {}),
+    ...(liveFallback.calls ? { liveFallback: {...liveFallback, hitRate:liveFallback.hits/liveFallback.calls} } : {}),
     budgets: [...budgets.values()].sort((a, b) => b.cuts - a.cuts || b.calls - a.calls) };
   return { now, enabled, session, quality, efficiency, diagnostics, summary: { ...summarize(overall), ...counts }, trend, tools, recent: recent.slice(-50).reverse() };
 }

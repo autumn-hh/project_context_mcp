@@ -8,20 +8,20 @@ export interface ProjectTerm {
   line: number | null;
 }
 
-type Chunk = { source: string; content: string; startLine: number };
+export type TermChunk = { id: string; source: string; content: string; startLine: number };
 
 // Only read indexed snippets that share Chinese bigrams with the task. A join
 // against current chunks prevents a stale posting from restoring a deleted hint.
-function matchingChunks(db: SqliteDatabase, query: string): Chunk[] {
+function matchingChunks(db: SqliteDatabase, query: string): TermChunk[] {
   const grams = [...new Set([...query.matchAll(/(?=(\p{Script=Han}{2}))/gu)].map(m => m[1]!))].slice(0, 32);
   const slots = grams.map(() => "?").join(",");
   return db.prepare("WITH matches AS (SELECT item_id, count(*) AS weight FROM search_ngrams " +
     "WHERE item_kind='chunk' AND term IN (" + slots + ") GROUP BY item_id ORDER BY weight DESC, item_id LIMIT 32) " +
-    "SELECT c.source_path AS source, c.content, c.start_line AS startLine FROM matches m JOIN chunks c ON c.id=m.item_id " +
-    "ORDER BY m.weight DESC, c.source_path, c.start_line LIMIT 32").all(...grams) as Chunk[];
+    "SELECT c.id, c.source_path AS source, c.content, c.start_line AS startLine FROM matches m JOIN chunks c ON c.id=m.item_id " +
+    "ORDER BY m.weight DESC, c.source_path, c.start_line LIMIT 32").all(...grams) as TermChunk[];
 }
 
-export function projectTerms(db: SqliteDatabase, query: string): ProjectTerm[] {
+export function projectTerms(db: SqliteDatabase, query: string, evidence?: TermChunk[]): ProjectTerm[] {
   const task = query.trim().slice(0, 2048);
   if (!/\p{Script=Han}{2}/u.test(task) || /^\S+\.[a-z0-9]+$/i.test(task)) return [];
   const hints = new Map<string, ProjectTerm>();
@@ -35,7 +35,9 @@ export function projectTerms(db: SqliteDatabase, query: string): ProjectTerm[] {
   for (const { memory, evidence } of reviewed.items) {
     add(evidence.matchedName, evidence.name, "memory:" + memory.id, null);
   }
-  for (const { source, content, startLine } of matchingChunks(db, task)) {
+  const chunks = matchingChunks(db, task);
+  evidence?.push(...chunks);
+  for (const { source, content, startLine } of chunks) {
     if (/\.vue$/i.test(source)) {
       for (const item of content.matchAll(/<([\w-]*form-item)\b([^>]{0,400})>([\s\S]{0,600}?)<\/\1>/giu)) {
         const label = /\slabel\s*=\s*["'](\p{Script=Han}{2,24})["']/u.exec(item[2]!);

@@ -57,7 +57,11 @@ export function generateVersionControlCandidates(
       sourceRef: snapshot.revision ? `${snapshot.revision}:${path}` : path,
       reason: `Generated from added lines in the current ${snapshot.kind} diff; review before accepting.`,
       confidence: 0.55,
-      evidence: { path, diffHash: snapshot.diffHash, changeCount: lines.length },
+      evidence: {
+        path, diffHash: snapshot.diffHash, changeCount: lines.length,
+        // The revision in sourceRef is the diff base, not proof of a committed addition.
+        ...(snapshot.kind === "git" ? { origin: "worktreeDiff", baseRevision: snapshot.revision } : {}),
+      },
     });
     if (insertCandidate(db, candidate, path)) created.push(candidate);
   }
@@ -145,11 +149,12 @@ export function generateTaskCandidates(db: SqliteDatabase, task: TaskRecord): Me
 
 export function listCandidates(
   db: SqliteDatabase, status = "pending", limit = 50, summaries: "include" | "exclude" | "only" = "include",
+  offset = 0,
 ): MemoryCandidate[] {
   const typeFilter = summaries === "exclude" ? " AND type <> 'task-summary'"
     : summaries === "only" ? " AND type = 'task-summary'" : "";
-  return (db.prepare(`SELECT * FROM memory_candidates WHERE status = ?${typeFilter} ORDER BY created_at DESC LIMIT ?`)
-    .all(status, limit) as CandidateRow[]).map(mapCandidate);
+  return (db.prepare(`SELECT * FROM memory_candidates WHERE status = ?${typeFilter} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
+    .all(status, limit, offset) as CandidateRow[]).map(mapCandidate);
 }
 
 export const candidateReviewSchema = z.object({

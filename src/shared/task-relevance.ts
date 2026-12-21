@@ -1,3 +1,8 @@
+// Tool names such as task_query share the prefix but are ordinary search terms.
+export function mentionedTaskIds(text: string): string[] {
+  return [...new Set(text.match(/\btask_[a-f0-9]{32}\b/giu)?.map(id => id.toLowerCase()))];
+}
+
 const STOP_WORDS = new Set([
   "the", "and", "for", "with", "this", "that", "task", "project", "change", "fix",
   "任务", "项目", "修改", "修复", "实现", "检查", "需要", "进行", "相关", "工作", "一下",

@@ -101,7 +101,10 @@ export function recallMemories(
   const ranked = rrfMerge(channels, (item) => item.id)
     .map(({ item: memory, score }) => {
       const overlap = taskOverlap(terms, memory.content) + 2 * taskOverlap(terms, memory.title);
-      return { memory, score: score * (1 + overlap / terms.length) };
+      // Reward multiple distinct title bigrams even when only one channel matched.
+      const titleHits = hanTerms.filter(term => memory.title.includes(term)).length;
+      const boost = query.trim() === memory.title.trim() ? 4 : 1 + Math.min(2, Math.max(0, titleHits - 1) * 0.5);
+      return { memory, score: score * (1 + overlap / terms.length) * boost };
     })
     .sort((a, b) => b.score - a.score
       || b.memory.updatedAt.localeCompare(a.memory.updatedAt)

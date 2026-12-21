@@ -22,6 +22,10 @@ describe("monitorReport", () => {
       call(start + 3, { trace: { taskHash } }), call(now, { tool: "project_context", ms: 800, truncated: true }),
     ], 1, now, true);
     expect(report.diagnostics).toEqual({ omittedRules: 0, timedCalls: 2, linkedQueries: 4, linkedTasks: 2, contextTasks: 1,
+      feedback: { tasks: 0, excluded: 0, changed: 0, firstHits: 0, laterHits: 0, misses: 0,
+        exclusions: { missingCompletion: 0, emptyChanges: 0, missingContext: 0, incompleteRetrieval: 0 }, unlinkedCompletions: 0,
+        zeroHitTasks: 0, firstCoverage: null, cumulativeCoverage: null, recallAt5: null, recallAt10: null, mrr: null, tokensPerHit: null,
+        contexts: 0, repeats: 0, tokens: 0, memories: 0, samples: [] },
       slowest: { tool: "project_context", ms: 60, phase: { stage: "pack", ms: 45 } },
       budgets: [{ source: "manual", calls: 2, cuts: 1 }] });
     expect(report.efficiency).toMatchObject({ budgetTotal: 1200, budgetUsed: 1000, cuts: 2 });

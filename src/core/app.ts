@@ -12,12 +12,14 @@ import { saveRemoteTarget, loadRemoteTarget, listRemoteTargets, type RemoteTarge
 import { loadGlobalConfig } from "../config/paths.js";
 import { normalizeTaskSummaryTitles, previewTaskSummaryTitles } from "../memory/title-normalization.js";
 import { ProjectService, type ProjectRecord } from "../projects/project-service.js";
-import { indexProject, type IndexOptions, type IndexResult } from "../indexing/indexer.js";
+import { indexProject, type IndexedWrite, type IndexOptions, type IndexResult } from "../indexing/indexer.js";
 import { briefContentProtection, readContentProtection, withBriefProtection } from "../indexing/content-protection.js";
 import { waitForOtherIndexer, withIndexLease } from "../indexing/index-lease.js";
+import { markStage } from "../monitor/trace.js";
 import { briefIndexRun } from "../indexing/run-log.js";
 import { isOutdatedProcessError, outdatedProcessError, processFreshness } from "../shared/process-freshness.js";
 import { PROJECT_SCHEMA_VERSION } from "../storage/schema.js";
+import { lookupEvent, rememberEvent } from '../memory/event-receipts.js';
 import { findFiles } from "../search/file-search.js";
 import { searchProject, type SearchHit } from "../search/search-service.js";
 import { readSearchRanking, readSearchRankingSync, writeSearchRanking, type SearchRankingSettings } from "../search/search-ranking.js";
@@ -117,6 +119,25 @@ import {
   type GraphOptions,
 } from "../code-intelligence/graph-service.js";
 import { symbolCoverage } from "../code-intelligence/symbol-coverage.js";
+
+type IndexReport = IndexResult & {
+  symbols: number;
+  relations: number;
+  staleMemories: string[];
+  generatedCandidates: MemoryCandidate[];
+  git: Omit<GitSnapshot, "diff">;
+  vcs: Omit<VersionControlSnapshot, "diff">;
+};
+
+function coveredSince(db: SqliteDatabase, time: string, requireContent: boolean): boolean {
+  // A later failed writer may have replaced only part of the index.
+  return Boolean(db.prepare(
+    "SELECT 1 FROM index_runs WHERE id = (SELECT value FROM metadata WHERE key=?) " +
+    "AND status='completed' AND errors_json='[]' AND started_at > ? " +
+    "AND NOT EXISTS (SELECT 1 FROM index_runs newer WHERE newer.started_at >= index_runs.started_at " +
+    "AND (newer.status <> 'completed' OR newer.errors_json <> '[]'))",
+  ).get(requireContent ? "last_verified_index" : "last_full_index", time));
+}
 
 export class ProjectContextApp {
   readonly projects: ProjectService;
@@ -238,7 +259,7 @@ export class ProjectContextApp {
   }
 
   /** An ID survives a server restart, its watcher does not. Recover on the first managed read. */
-  async ensureProjectReady(projectId: string): Promise<ProjectWatchStatus | null> {
+  async ensureProjectReady(projectId: string, background = false): Promise<ProjectWatchStatus | null> {
     if (disabledWatches.has(projectId) || processFreshness.codeChanged()) return null;
     const project = this.projects.get(projectId);
     if (project.archivedAt) return null;
@@ -247,7 +268,7 @@ export class ProjectContextApp {
     if (pending) await pending.run;
     else if (!watch || watch.rootPath !== project.rootPath || watch.lastError?.code === "WATCH_ERROR"
         || (watch.lastError && !watch.pending && !watch.indexing)) {
-      try { await this.prepareProject(projectId, "fresh"); }
+      try { await this.prepareProject(projectId, background ? "auto" : "fresh"); }
       catch (error) {
         if (isOutdatedProcessError(error)) return null;
         throw error;
@@ -261,29 +282,33 @@ export class ProjectContextApp {
     if (processFreshness.codeChanged()) throw outdatedProcessError();
     if (options.signal?.aborted) throw new ProjectContextError("INDEX_CANCELLED", "Project indexing was cancelled.");
     const previous = projectWatches.status(projectId);
-    let pending = preparations.get(projectId);
+    const pending = preparations.get(projectId);
     const lastClean = () => this.withDb(projectId, (db) => db.prepare(
       "SELECT completed_at FROM (SELECT * FROM index_runs ORDER BY started_at DESC LIMIT 1) WHERE status='completed' AND errors_json='[]'",
     ).pluck().get() as string | undefined);
-    const baseline = mode === "fast" ? lastClean() : undefined;
     const watch = this.watchStart(projectId, DEFAULT_WATCH_DEBOUNCE_MS, false);
-    if (baseline) {
-      return {
-        managedIndex: null, watch: pending ? watch : projectWatches.refreshSoon(projectId),
-        freshness: "refreshing", indexedAt: baseline,
-        warnings: ["Background refresh in progress. Managed searches wait for reconciliation."],
-      };
+    if (mode === "auto" && !pending && !watch.pending && !watch.indexing && !watch.lastError
+        && watch.lastIndexAt && Date.now() - Date.parse(watch.lastIndexAt) < 86_400_000) {
+      const indexedAt = lastClean();
+      if (indexedAt) return { managedIndex: null, watch, freshness: "tracked", indexedAt };
     }
-    if (!pending && mode === "auto" && previous?.rootPath === watch.rootPath && !watch.lastError
-        && (watch.lastIndexAt || watch.pending || watch.indexing)) {
-      // A fast open can already be reconciling this root before its first lastIndexAt exists.
-      const flushed = await this.watchFlush(projectId);
-      if (flushed?.rootPath === watch.rootPath && !flushed.lastError && flushed.lastIndexAt
-          && Date.now() - Date.parse(flushed.lastIndexAt) < 24 * 60 * 60 * 1000) {
-        const indexedAt = lastClean();
-        if (indexedAt) return { managedIndex: null, watch: flushed, freshness: "tracked", indexedAt };
-      }
-      pending = preparations.get(projectId);
+    const baseline = mode === "fast" ? lastClean() : mode === "auto"
+      ? this.withDb(projectId, db => db.prepare(
+        "SELECT completed_at FROM index_runs WHERE status='completed' AND errors_json='[]' ORDER BY started_at DESC LIMIT 1",
+      ).pluck().get() as string | undefined) : undefined;
+    if (baseline || mode === "auto") {
+      // The watcher owns the controller and database beyond the opening request.
+      const progress = this.withDb(projectId, db => db.prepare(
+        "SELECT id AS runId, started_at AS startedAt, scanned, indexed, skipped FROM index_runs " +
+        "WHERE status='running' AND id=(SELECT json_extract(value,'$.runId') FROM metadata " +
+        "WHERE key='index_lease' AND json_valid(value) AND json_extract(value,'$.expiresAt')>?)",
+      ).get(new Date().toISOString()));
+      return {
+        ...(progress ? {progress} : {}),
+        managedIndex: null, watch: pending || watch.pending || watch.indexing ? watch : projectWatches.refreshSoon(projectId),
+        freshness: baseline ? "refreshing" : "indexing", indexedAt: baseline ?? null,
+        warnings: ["Background indexing in progress. Searches may return partial live results."],
+      };
     }
     const verifyContent = mode === "verify";
     let managedIndex: Awaited<ReturnType<ProjectContextApp["index"]>>;
@@ -291,7 +316,7 @@ export class ProjectContextApp {
       managedIndex = await pending.run;
     } else {
       const run = projectWatches.refresh(projectId, (signal) => this.index(projectId, {
-        ...options, verifyContent, signal: options.signal ? AbortSignal.any([options.signal, signal]) : signal,
+        ...options, trigger: mode, verifyContent, signal: options.signal ? AbortSignal.any([options.signal, signal]) : signal,
       }));
       preparations.set(projectId, { run, verifyContent });
       try { managedIndex = await run; }
@@ -345,21 +370,18 @@ export class ProjectContextApp {
     return this.userMemoryService.updateStatus(memoryId, status);
   }
 
-  async index(projectId: string, options: IndexOptions = {}) {
+  async index(projectId: string, options: IndexOptions, watchSince: string): Promise<IndexReport | null>;
+  async index(projectId: string, options?: IndexOptions): Promise<IndexReport>;
+  async index(projectId: string, options: IndexOptions = {}, watchSince?: string) {
     if (activeMigrations.has(projectId)) {
       throw new ProjectContextError("INDEX_MIGRATION_RUNNING", "Wait for the active index migration to finish.");
     }
-    return this.indexInternal(projectId, options);
+    return this.indexInternal(projectId, options, watchSince);
   }
 
-  private async indexInternal(projectId: string, options: IndexOptions = {}): Promise<IndexResult & {
-    symbols: number;
-    relations: number;
-    staleMemories: string[];
-    generatedCandidates: MemoryCandidate[];
-    git: Omit<GitSnapshot, "diff">;
-    vcs: Omit<VersionControlSnapshot, "diff">;
-  }> {
+  private async indexInternal(projectId: string): Promise<IndexReport>;
+  private async indexInternal(projectId: string, options: IndexOptions, watchSince?: string): Promise<IndexReport | null>;
+  private async indexInternal(projectId: string, options: IndexOptions = {}, watchSince?: string) {
     const project = this.projects.get(projectId);
     if (processFreshness.codeChanged()) throw outdatedProcessError();
     if (activeIndexes.has(projectId)) {
@@ -372,31 +394,31 @@ export class ProjectContextApp {
         if (schema > PROJECT_SCHEMA_VERSION) {
           throw outdatedProcessError(`The project database uses schema ${schema}, newer than this process supports (${PROJECT_SCHEMA_VERSION}).`);
         }
-        return withIndexLease(db, options.signal, (runId) => this.runIndex(db, project, projectId, options, runId));
+        return withIndexLease(db, options.signal, async (runId) => {
+          // Check after acquiring the lease. Two windows can both observe an idle
+          // database before one of them wins the lease and completes the scan.
+          const requireContent = !!options.changedPaths || !!options.verifyContent ||
+            ["overflow", "unknown-event", "baseline", "ignore-change"].includes(options.trigger ?? "");
+          if (watchSince && coveredSince(db, watchSince, requireContent)) return null;
+          return this.runIndex(db, project, projectId, options, runId);
+        });
       });
     } finally {
       activeIndexes.delete(projectId);
     }
   }
 
-  private async runIndex(db: SqliteDatabase, project: ProjectRecord, projectId: string, options: IndexOptions, runId: string): Promise<IndexResult & {
-    symbols: number;
-    relations: number;
-    staleMemories: string[];
-    generatedCandidates: MemoryCandidate[];
-    git: Omit<GitSnapshot, "diff">;
-    vcs: Omit<VersionControlSnapshot, "diff">;
-  }> {
-    const sourceHashes = new Map((db.prepare("SELECT path, content_hash FROM sources").all() as Array<{
-      path: string; content_hash: string;
-    }>).map((row) => [row.path, row.content_hash]));
-    const result = await indexProject(db, project, { ...options, runId });
+  private async runIndex(db: SqliteDatabase, project: ProjectRecord, projectId: string, options: IndexOptions, runId: string): Promise<IndexReport> {
+    const writes: IndexedWrite[] = [];
+    const result = await indexProject(db, project, { ...options, runId }, writes);
+    const vcsStart = performance.now();
     const vcs = await captureVersionControlState(db, project.rootPath);
+    markStage('vcs', vcsStart);
     const vcsCandidates = generateVersionControlCandidates(db, vcs);
     const vcsChangedPaths = new Set(vcs.changes.map((change) => change.path));
     const fileCandidates = generateFileCandidates(
       db,
-      indexedSourceChanges(db, sourceHashes).filter((change) => !vcsChangedPaths.has(change.path)),
+      indexedSourceChanges(db, writes.filter((change) => !vcsChangedPaths.has(change.path))),
     );
     const generatedCandidates = [...vcsCandidates, ...fileCandidates];
     const staleMemories = detectMemoryDrift(db);
@@ -424,15 +446,13 @@ export class ProjectContextApp {
   }
 
   /**
-   * Whether an error-free run started after `time`, after waiting for any other process's run.
+   * Only a full reconciliation can cover another watcher's unrelated paths.
    * Watchers in several processes see the same file events; this lets all but one of them skip.
    */
-  async indexedSince(projectId: string, time: string, signal?: AbortSignal): Promise<boolean> {
+  async indexedSince(projectId: string, time: string, signal?: AbortSignal, requireContent = false): Promise<boolean> {
     return this.withDbAsync(projectId, async (db) => {
       await waitForOtherIndexer(db, signal);
-      return Boolean(db.prepare(
-        "SELECT 1 FROM index_runs WHERE status = 'completed' AND errors_json = '[]' AND started_at > ? LIMIT 1",
-      ).get(time));
+      return coveredSince(db, time, requireContent);
     });
   }
 
@@ -526,12 +546,17 @@ export class ProjectContextApp {
     sourceKind: string;
     sourceRef?: string;
     supersedesId?: string;
+    externalEventId?: string;
     knowledge?: KnowledgeDocument;
   }): MemoryRecord & { knowledgeProposal?: MemoryKnowledgeRecord } {
-    return this.withDb(projectId, (db) => db.transaction(() => {
+    return this.withDb(projectId, (db) => rememberEvent(db, input, () => {
       const memory = remember(db, input);
       return input.knowledge ? { ...memory, knowledgeProposal: proposeMemoryKnowledge(db, memory.id, input.knowledge) } : memory;
-    })());
+    }));
+  }
+
+  lookupMemoryEvent(projectId: string, sourceKind: string, externalEventId: string) {
+    return this.withDb(projectId, db => db.transaction(() => lookupEvent(db, sourceKind, externalEventId))());
   }
 
   memoryKnowledge(projectId: string, options: Parameters<typeof listMemoryKnowledge>[1] = {}) {
@@ -546,8 +571,8 @@ export class ProjectContextApp {
     return this.withDb(projectId, (db) => reviewMemoryKnowledge(db, input));
   }
 
-  memories(projectId: string, status = "active", limit = 50): MemoryRecord[] {
-    return this.withDb(projectId, (db) => listMemories(db, status, limit));
+  memories(projectId: string, status = "active", limit = 50, offset = 0): MemoryRecord[] {
+    return this.withDb(projectId, (db) => listMemories(db, status, limit, 'include', offset));
   }
 
   memory(projectId: string, memoryId: string): MemoryRecord {
@@ -562,8 +587,8 @@ export class ProjectContextApp {
     return this.withDb(projectId, (db) => updateMemoryStatus(db, memoryId, status));
   }
 
-  candidates(projectId: string, status = "pending", limit = 50): MemoryCandidate[] {
-    return this.withDb(projectId, (db) => listCandidates(db, status, limit));
+  candidates(projectId: string, status = "pending", limit = 50, offset = 0): MemoryCandidate[] {
+    return this.withDb(projectId, (db) => listCandidates(db, status, limit, 'include', offset));
   }
 
   previewTaskSummaryTitles(projectId: string): ReturnType<typeof previewTaskSummaryTitles> {
@@ -1244,7 +1269,7 @@ const activeMigrations = new Set<string>();
 const activeIndexes = new Set<string>();
 const disabledWatches = new Set<string>();
 const preparations = new Map<string, { run: ReturnType<ProjectContextApp["index"]>; verifyContent: boolean }>();
-const projectWatches = new ProjectWatchService(async (projectId, changedAt, signal) => {
+const projectWatches = new ProjectWatchService(async (projectId, changedAt, signal, changedPaths, trigger) => {
   // An outdated process stops watching altogether; its client restarts it on the new build.
   if (processFreshness.codeChanged()) {
     projectWatches.stopAll();
@@ -1252,8 +1277,12 @@ const projectWatches = new ProjectWatchService(async (projectId, changedAt, sign
   }
   const app = await ProjectContextApp.create();
   try {
-    if (changedAt && await app.indexedSince(projectId, changedAt, signal)) return;
-    await app.index(projectId, { signal });
+    // A metadata-only walk may miss same-size edits with restored timestamps.
+    const options = { signal, changedPaths, trigger };
+    const result = changedAt ? await app.index(projectId, options, changedAt) : await app.index(projectId, options);
+    if (result?.metrics?.changedPaths && result.errors.some(error => error.kind === "file-processing")) {
+      throw new ProjectContextError("INDEX_FAILED", "File update failed during watch indexing.");
+    }
   } catch (error) {
     if (!isOutdatedProcessError(error)) throw error;
     projectWatches.stopAll();
@@ -1284,17 +1313,13 @@ function readVersionControlState(db: SqliteDatabase): Record<string, string> {
 
 function indexedSourceChanges(
   db: SqliteDatabase,
-  previousHashes: Map<string, string>,
+  writes: IndexedWrite[],
 ): IndexedSourceChange[] {
-  const current = db.prepare("SELECT path, content_hash FROM sources").all() as Array<{
-    path: string; content_hash: string;
-  }>;
-  return current.flatMap((source) => {
-    const previousHash = previousHashes.get(source.path) ?? null;
-    if (previousHash === source.content_hash) return [];
-    const content = (db.prepare(
-      "SELECT content FROM chunks WHERE source_path = ? ORDER BY start_line",
-    ).pluck().all(source.path) as string[]).join("\n");
-    return [{ path: source.path, previousHash, currentHash: source.content_hash, content }];
-  });
+  if (!writes.length) return [];
+  // Candidate generation filters by path first. Read only qualifying documents via chunks_source_id_idx.
+  const chunks = db.prepare("SELECT content FROM chunks WHERE source_id = ? ORDER BY start_line").pluck();
+  return writes.map(({ sourceId, path, previousHash, currentHash }) => ({
+    path, previousHash, currentHash,
+    get content() { return (chunks.all(sourceId) as string[]).join("\n"); },
+  }));
 }

@@ -1,7 +1,8 @@
+import { detailSession } from '../src/monitor/details.js';
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { measureCall } from "../src/monitor/capture.js";
-import { markStage } from "../src/monitor/trace.js";
+import { measureCall, trackContextFiles } from "../src/monitor/capture.js";
+import { markStage, recordLiveScan, recordOpenedProject, recordRetrieval } from "../src/monitor/trace.js";
 import { historyBoost } from '../src/monitor/history.js';
 import { monitorReport } from "../src/monitor/report.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -18,6 +19,119 @@ function event(at: number): CallEvent {
     fingerprint: "digest", compact: true, tokens: 80, truncated: false, returned: 1,
     resultDigest: null, omittedFiles: null, omittedWarnings: null, omittedEvidence: null, shortened: null };
 }
+
+it('counts delivered live hits per successful call, including empty and mixed scans', async () => {
+  vi.stubEnv('PROJECT_CONTEXT_HOME', root);
+  vi.stubEnv('PROJECT_CONTEXT_MONITOR', '1');
+  const send = (tool:string, result:unknown, failed = false) => measureCall(tool,{},()=>{
+    recordLiveScan();
+    return {structuredContent:{result}, isError:failed};
+  });
+  try {
+    await send('project_search', []);
+    await send('project_search_enhanced', {hits:[{status:'partial'}]});
+    await send('project_find_files', {files:[{path:'private.ts'}]});
+    await send('project_context', {files:[{partial:true}],budget:{truncated:false,shortened:0}});
+    await send('project_context', {files:[{path:'indexed.ts'}]});
+    await send('project_context', {relevant:[]});
+    await send('project_search', [], true);
+    await measureCall('project_search',{},()=>({structuredContent:{result:[]}}));
+    const report = monitorReport(readCalls(root,0),1,Date.now(),true);
+    expect(report.diagnostics.liveFallback).toEqual({calls:6,hits:3,hitRate:0.5});
+    expect(report.quality.complete).toBe(0);
+    expect(JSON.stringify(report)).not.toContain('private.ts');
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it('attributes failed opens only after the project is identified', async () => {
+  vi.stubEnv('PROJECT_CONTEXT_HOME', root);
+  vi.stubEnv('PROJECT_CONTEXT_MONITOR', '1');
+  const projectId = 'prj_' + 'b'.repeat(32);
+  try {
+    await measureCall('project_open', {}, () => { recordOpenedProject(projectId); return {isError:true}; });
+    await measureCall('project_open', {}, () => ({isError:true}));
+    expect(readCalls(root,0)).toEqual(expect.arrayContaining([
+      expect.objectContaining({failed:true,projectId}), expect.objectContaining({failed:true,projectId:null}),
+    ]));
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it('scores logical rankings and follow-up searches without exporting identifiers', async () => {
+  vi.stubEnv('PROJECT_CONTEXT_HOME', root);
+  vi.stubEnv('PROJECT_CONTEXT_MONITOR', '1');
+  const projectId = 'prj_' + 'a'.repeat(32);
+  const args = {projectId, taskId:'task_' + 'c'.repeat(32), task:'private question'};
+  const send = (tool:string, result:unknown) => measureCall(tool,args,()=>({structuredContent:{result}}));
+  try {
+    await send('project_context',trackContextFiles({projects:[projectId], files:[], reuse:{order:[1]},
+      evidence:[{id:'mem_private'}], budget:{usedTokens:92}}, [{path:'src/private.ts'}]));
+    await send('project_search',[{kind:'chunk',source:'extra.ts'},{kind:'memory',source:'new.ts'}]);
+    await send('task_complete',{id:args.taskId,status:'completed',checkpoint:{changedFiles:['./src\\private.ts','extra.ts','new.ts']}});
+    const rows = readCalls(root,0);
+    const report = monitorReport(rows,1,Date.now(),true);
+    expect(report.diagnostics.feedback).toMatchObject({tasks:1,changed:3,firstHits:1,laterHits:1,misses:1,memories:1,tokens:92});
+    expect(JSON.stringify(rows)).not.toMatch(/private|extra\.ts|new\.ts/);
+    expect(JSON.stringify(report)).not.toContain(rows[0]!.trace!.feedback!.files[0]!);
+    for (const [i, changedFiles] of [['../invalid'],['valid.ts'],['*.ts']].entries()) {
+      args.taskId = 'task_' + String(i).repeat(32);
+      await send('project_context',{projects:i===1?[projectId,'second']:[projectId],files:[]});
+      await send('task_complete',{id:args.taskId,status:'completed',checkpoint:{changedFiles}});
+    }
+    expect(monitorReport(readCalls(root,0),1,Date.now(),true).diagnostics.feedback.excluded).toBe(3);
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it('captures only opted-in single-project assemblies and keeps content out of reports', async () => {
+  vi.stubEnv('PROJECT_CONTEXT_HOME',root);
+  vi.stubEnv('PROJECT_CONTEXT_MONITOR','1');
+  const projectId = 'prj_'+'a'.repeat(32);
+  const snapshot = vi.fn();
+  recordCall(root,event(Date.now()),snapshot);
+  expect(snapshot).not.toHaveBeenCalled();
+  const args = {projectId,task:'sample question',format:'compact'};
+  const result = {files:[{path:'demo.ts',excerpt:'Bearer examplevalue'}],budget:{usedTokens:100},warnings:[]};
+  const output = {structuredContent:{result}};
+  try {
+    detailSession(root,projectId,true);
+    const retrieval = {initialFiles:0, addedFiles:3, scopeRejected:2, scopeRecovered:1, selectedMemories:1};
+    await measureCall('project_context',args,()=>{ recordRetrieval(retrieval); return output; });
+    await measureCall('project_context',{...args,relatedProjectIds:['another']},()=>output);
+    await measureCall('project_context',args,()=>({...output,isError:true}));
+    const rows = readCalls(root,0);
+    const report = monitorReport(rows,1,Date.now(),true);
+    expect(JSON.stringify(report)).not.toContain('sample question');
+    const ids = report.recent.map(r=>r.detailId).filter(Boolean);
+    expect(ids).toHaveLength(1);
+    const detail = detailSession(root,projectId,undefined,ids[0]).detail;
+    expect(detail.masked).toBe(true);
+    expect(detail.snapshot.request.task).toBe(args.task);
+    expect(detail.snapshot.retrieval).toEqual(retrieval);
+    expect(detail.snapshot.result).not.toHaveProperty('retrieval');
+    expect(JSON.stringify(rows)).not.toContain('scopeRecovered');
+    expect(JSON.stringify(detail)).not.toContain('examplevalue');
+    detailSession(root,'other',true);
+    expect(detailSession(root,'other',undefined,ids[0]).detail).toBeNull();
+    detailSession(root,projectId,false);
+    detailSession(root,projectId,true);
+    expect(detailSession(root,projectId,undefined,ids[0]).detail).toBeNull();
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it('limits detail count, payload size and lifetime independently of metrics', () => {
+  const expires = detailSession(root,'one',true).expires!;
+  for (let i=0;i<31;i++) recordCall(root,event(Date.now()),()=>i===30 ? 'x'.repeat(262145) : i);
+  const rows = readCalls(root,0);
+  expect(rows).toHaveLength(31);
+  const details = rows.map(row=>detailSession(root,'one',undefined,row.detailId).detail);
+  expect(details.filter(Boolean)).toHaveLength(30);
+  expect(details).toContainEqual({oversize:true});
+  const clock = vi.spyOn(Date,'now').mockReturnValue(expires);
+  try { expect(detailSession(root,'one')).toEqual({expires:null,detail:null}); }
+  finally { clock.mockRestore(); }
+  const db = new Database(join(root,'mcp-calls.sqlite'));
+  try { expect(db.prepare('SELECT count(*) FROM context_details').pluck().get()).toBe(0); }
+  finally { db.close(); }
+});
 
 it("isolates concurrent stages and hashes task links separately from query fingerprints", async () => {
   vi.stubEnv("PROJECT_CONTEXT_HOME", root);
@@ -54,14 +168,40 @@ it("isolates concurrent stages and hashes task links separately from query finge
   } finally { vi.unstubAllEnvs(); }
 });
 
+it("compares logical rankings across snapshots without persisting reuse handles", async () => {
+  vi.stubEnv("PROJECT_CONTEXT_HOME", root);
+  vi.stubEnv("PROJECT_CONTEXT_MONITOR", "1");
+  const files = [{path:"a"},{path:"b"}];
+  const capture = async (result: object, reuse?: string) => {
+    await measureCall("project_context", {task:"same",reuse}, () => ({structuredContent:{result}}));
+    return readCalls(root,0).at(-1)!;
+  };
+  try {
+    const full = await capture({files});
+    const start = await capture(trackContextFiles({files,budget:{usedTokens:111},reuse:{id:"private-1"}},files,100),"start");
+    const repeat = await capture(trackContextFiles({files:[],budget:{usedTokens:70},reuse:{id:"private-2",order:[1,2]}},files,100),"private-1");
+    const changed = await capture(trackContextFiles({files:[],reuse:{id:"private-3",order:[2,1]}},[...files].reverse()),"private-2");
+    expect(full.resultDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(start.resultDigest).toBe(full.resultDigest);
+    expect(repeat.resultDigest).toBe(full.resultDigest);
+    expect(changed.resultDigest).not.toBe(full.resultDigest);
+    const rows = readCalls(root,0);
+    expect(rows.map(r => r.returned)).toEqual([2,2,2,2]);
+    expect(new Set(rows.map(r => r.fingerprint)).size).toBe(1);
+    expect(JSON.stringify(rows)).not.toContain("private-");
+    expect(monitorReport(rows,1,Date.now(),true).diagnostics.reuse).toEqual({samples:2, requests:1, hits:1, files:2, savedTokens:19});
+  } finally { vi.unstubAllEnvs(); }
+});
+
 it("records manual, automatic, history and default budgets even without a session sample", async () => {
   vi.stubEnv("PROJECT_CONTEXT_HOME", root);
   vi.stubEnv("PROJECT_CONTEXT_MONITOR", "1");
   try {
-    for (const source of ["manual", "automatic", "history", "default"]) {
+    for (const source of ["manual", "automatic", "history", "priority", "default"]) {
       const args = source === "manual" ? {budgetTokens: 1200} : {};
       const budget = {requestedTokens: 1200, automatic: source === "automatic" || source === "history",
-        historyBoost: source === "history" ? 500 : 0};
+        priorityBoost: source === "priority" ? 1000 : 0,
+        historyBoost: source === "history" || source === "priority" ? 500 : 0};
       await measureCall("project_context", args, () => ({structuredContent: {result: {files: [], budget}}}));
       expect(readCalls(root, 0).at(-1)?.trace).toEqual({budgetSource: source, requestedTokens: 1200});
     }
@@ -106,6 +246,10 @@ it('boosts only repeated omissions on different automatic requests with sufficie
     vi.stubEnv('PROJECT_CONTEXT_MONITOR','1');
     await capture('three',8000,true,0);
     expect(boost()).toBe(0);
+    for (const name of ['a','b','c','d','e']) await capture(name);
+    expect(boost()).toBe(1000);
+    await capture('e',8000,true,0);
+    expect(boost()).toBe(500);
   } finally { vi.unstubAllEnvs(); }
 });
 

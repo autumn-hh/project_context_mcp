@@ -3,6 +3,46 @@ import { withTrace, type CallTrace } from '../src/monitor/trace.js';
 import { packCompact } from '../src/context/compact-context.js';
 import { estimateTokens } from '../src/context/context-service.js';
 
+it('adds optional line hints only from spare automatic budget without displacing evidence',()=>{
+  const file = {projectId:'a',path:'main.ts',line:10};
+  const g = {files:[file],warnings:[],evidence:[{projectId:'a',kind:'constraint',preview:'keep'}]};
+  const anchors = new Map([[file,[50,120]]]);
+  const run = (budget?:number)=>packCompact([g],['a'],'modify',budget,1,performance.now(),undefined,0,anchors);
+  expect(run(1000).files[0]).not.toHaveProperty('alsoLines');
+  const r = run();
+  expect(r.files[0]).toMatchObject({line:10,alsoLines:[50,120]});
+  expect(r.evidence).toEqual(g.evidence);
+  expect(r.budget.usedTokens).toBe(estimateTokens(JSON.stringify(r)));
+  expect(r.budget.usedTokens).toBeLessThanOrEqual(r.budget.requestedTokens);
+});
+
+it('recovers safeguards only when the automatic session has room and the retry helps', () => {
+  const sample = {source:'client' as const,windowTokens:100000,usedTokens:30000,sampledAt:Date.now()};
+  const warnings = Array.from({length:30},()=>({projectId:'p',message:'文'.repeat(150)}));
+  const g = {warnings,files:[],evidence:[]};
+  const run = (usedTokens:number, cap?:number) => packCompact([g],['p'],'locate',cap,1,performance.now(),{...sample,usedTokens});
+  const boosted = run(30000);
+  expect(boosted.budget.priorityBoost).toBe(1000);
+  expect(boosted.budget.usedTokens).toBeLessThanOrEqual(4000);
+  expect(boosted.warnings.length).toBeGreaterThan(run(30000,3000).warnings.length);
+  expect(run(30000,3000).budget.priorityBoost).toBeUndefined();
+  expect(run(70000).budget.priorityBoost).toBeUndefined();
+  g.warnings = [{projectId:'p',message:'文'.repeat(8000)}];
+  expect(run(30000).budget.priorityBoost).toBeUndefined();
+});
+
+it('prioritizes direct edges of the top debug file without losing rules or grouping', () => {
+  const projectId = 'p';
+  const rule = {projectId,kind:'constraint',preview:'keep'};
+  const edge = {projectId,kind:'relation',from:'fn',source:'z.ts',type:'CALLS',to:'a',line:1};
+  const g = {files:[{projectId,path:'z.ts'}],warnings:[],evidence:[
+    ...Array.from({length:30},(_,i)=>({...edge,source:i+'.ts'})),rule,edge,{...edge,to:'b',line:2}]};
+  const r = packCompact([g],[projectId],'debug',500);
+  expect(r.evidence[0]).toEqual(rule);
+  expect(r.evidence[1]).toEqual({...edge,also:[['b',2]]});
+  expect(r.budget.truncated).toBe(true);
+});
+
 it('keeps rules ahead of secondary files and reports missing constraints separately', () => {
   const projectId = 'p';
   const files = Array.from({length:30},(_,i)=>({projectId,path:'src/module'+i+'.ts',line:1}));
@@ -30,6 +70,14 @@ function group(projectId: string) {
     notes:new Set(notes),
   };
 }
+
+it('suggests targeted follow-ups while respecting warnings', () => {
+  const g = {files:group('a').files,warnings:[],evidence:[]};
+  expect(packCompact([g],['a'],'locate',1000,2).next).toContain('before another lookup');
+  expect(packCompact([{...g,warnings:group('a').warnings}],['a'],'locate',1000,2).next).not.toContain('before another lookup');
+  const files = Array.from({length:50},(_,i)=>({...g.files[0],path:'file'+i}));
+  expect(packCompact([{...g,files}],['a'],'locate',500,2).next).toContain('project_find_files');
+});
 
 it('retains every relation and rule under pressure and leaves generous responses unchanged', () => {
   const g = group('a');
