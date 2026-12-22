@@ -404,10 +404,14 @@ function relatedCode(db: SqliteDatabase, hits: SearchHit[]): ProjectContext["cod
   if (symbolIds.length === 0) return [];
   const placeholders = symbolIds.map(() => "?").join(", ");
   return db.prepare(`
-    SELECT from_name, to_name, relation_type, source_path, start_line
-    FROM relations WHERE from_symbol_id IN (${placeholders})
+    SELECT r.from_name, r.to_name, r.relation_type, r.source_path, r.start_line
+    FROM relations r WHERE r.from_symbol_id IN (${placeholders})
+    UNION ALL
+    SELECT r.from_name, r.to_name, r.relation_type, r.source_path, r.start_line
+    FROM relations r JOIN relation_targets t ON t.relation_id=r.id
+    WHERE t.to_symbol_id IN (${placeholders}) AND r.from_symbol_id NOT IN (${placeholders})
     ORDER BY source_path, start_line LIMIT ${CODE_RELATION_LIMIT}
-  `).all(...symbolIds).map((row) => {
+  `).all(...symbolIds,...symbolIds,...symbolIds).map((row) => {
     const item = row as {
       from_name: string; to_name: string; relation_type: string; source_path: string; start_line: number;
     };

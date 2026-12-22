@@ -135,9 +135,12 @@ export function planTargetUpdate(db: SqliteDatabase, sourceId: string, sourcePat
 export async function rebuildRelationTargets(
   db: SqliteDatabase,
   changed: boolean,
-  options: { signal?: AbortSignal; onBatch?: () => void | Promise<void> } = {},
+  options: { signal?: AbortSignal; onBatch?: () => void | Promise<void>; stats?: { mode?: string; rows?: number; resolved?: number } } = {},
 ): Promise<void> {
-  if (!changed && db.prepare("SELECT value FROM metadata WHERE key = 'relation_targets_version'").pluck().get() === TARGETS_VERSION) return;
+  if (!changed && db.prepare("SELECT value FROM metadata WHERE key = 'relation_targets_version'").pluck().get() === TARGETS_VERSION) {
+    if (options.stats) options.stats.mode = "reused";
+    return;
+  }
   const symbols = db.prepare(`
     SELECT id, name, qualified_name AS qualifiedName, source_path AS sourcePath FROM symbols
   `).all() as SymbolRow[];
@@ -152,6 +155,10 @@ export async function rebuildRelationTargets(
     SELECT id, source_path AS sourcePath, from_symbol_id AS fromSymbolId, from_name AS fromName, to_name AS toName,
            relation_type AS relationType, evidence FROM relations
   `).all() as RelationRow[];
+  if (options.stats) {
+    options.stats.mode = "full";
+    options.stats.rows = relations.length;
+  }
   const supertypes = new Map<string, SymbolRow[]>();
   const context: ResolveContext = {
     byQualifiedName, byName, imports: new Map(), wildcardPackages: new Map(), sourcePaths, supertypes,
@@ -181,11 +188,11 @@ export async function rebuildRelationTargets(
       for (const relation of relations.slice(offset, offset + 500)) {
         if (relation.relationType === "IMPORTS") {
           const path = importPaths.get(relation.id);
-          if (path) insert.run(relation.id, null, path);
+          if (path) { insert.run(relation.id, null, path); if (options.stats) options.stats.resolved = (options.stats.resolved ?? 0) + 1; }
           continue;
         }
         const target = heritageTargets.get(relation.id) ?? resolveSymbol(relation, context);
-        if (target) insert.run(relation.id, target.id, target.sourcePath);
+        if (target) { insert.run(relation.id, target.id, target.sourcePath); if (options.stats) options.stats.resolved = (options.stats.resolved ?? 0) + 1; }
       }
     }).immediate();
     await options.onBatch?.();

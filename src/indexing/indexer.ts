@@ -80,6 +80,9 @@ export interface IndexMetrics {
   cleanupMs: number;
   searchMs: number;
   relationsMs: number;
+  relationMode?: string;
+  relationRows?: number;
+  relationResolved?: number;
   totalMs: number;
 }
 
@@ -544,11 +547,16 @@ export async function indexProject(
     const relationsStart = performance.now();
     // Writes invalidate the version in their own transaction whenever
     // the source path set, symbols or outgoing relations can change.
+    const relationStats: {mode?: string; rows?: number; resolved?: number} = {};
     await rebuildRelationTargets(db, false, {
       ...(options.signal ? { signal: options.signal } : {}),
+      stats: relationStats,
       onBatch: () => reportProgress(options, result, "finalizing", "relation targets"),
     });
     metrics.relationsMs = performance.now() - relationsStart;
+    if (relationStats.mode !== undefined) metrics.relationMode = relationStats.mode;
+    if (relationStats.rows !== undefined) metrics.relationRows = relationStats.rows;
+    if (relationStats.resolved !== undefined) metrics.relationResolved = relationStats.resolved;
     throwIfCancelled(options.signal);
     // Advance the global checkpoints and their exceptions together. A real
     // processing failure must keep the previous verification/version markers.
