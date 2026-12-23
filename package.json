@@ -1,6 +1,6 @@
 {
   "name": "project-context-mcp",
-  "version": "0.13.1",
+  "version": "0.14.0",
   "description": "Local project memory for coding agents. Optional backup and sync.",
   "type": "module",
   "bin": {
@@ -12,6 +12,7 @@
     "README.md",
     "README.en.md",
     "PATCH_NOTES.md",
+    "CHANGELOG.md",
     "examples/codex",
     "docs/remote-backup.md",
     "docs/cloud-s3-acceptance.md",

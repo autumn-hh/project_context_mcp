@@ -4,7 +4,7 @@
   <img src="docs/assets/readme-banner-cn.jpg" alt="Project Context MCP — 本地项目记忆，让编程助手跨会话接着干" width="100%">
 </p>
 
-**中文** | [English](README.en.md)
+**中文** | [English](README.en.md) | [v0.14.0 更新记录](CHANGELOG.md)
 
 给编程助手用的本地「项目记忆」。
 
