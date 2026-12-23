@@ -15,6 +15,92 @@ const lines = [event('event_msg',{type:'task_started',turn_id:'private-id'}),
   event('response_item',{type:'function_call',name:'project_search'}),
   event('event_msg',{type:'task_complete',turn_id:'private-id'})];
 
+it('separates first input, cache drops, large outputs and explicit retry signals',()=>{
+  const request = (n:number,input:number,cached:number)=>event('event_msg',{type:'token_count',info:{
+    total_token_usage:{total_tokens:n},last_token_usage:{input_tokens:input,cached_input_tokens:cached,output_tokens:1}}});
+  const retry = event('event_msg',{type:'stream_error',message:'Reconnecting 1/3'});
+  const out = event('response_item',{type:'custom_tool_call_output',output:[{text:'x'.repeat(32001)}]});
+  const scan = parseUsage([lines[0]!,lines[1]!,request(1,148977,0),request(2,150000,147000),out,retry,retry,
+    request(3,160000,80000),request(3,160000,80000),lines[7]!]);
+  expect(scan.items[0]?.diagnostics).toMatchObject({first:148977,firstCached:0,largeFirst:1,large:2,drops:1,
+    peak:148977,peakAt:1,retries:2,afterRetry:80000,largeOutputs:1});
+  expect(JSON.stringify(scan)).not.toContain('xxxxxxxx');
+});
+
+it('separates cold, resumed, compacted and switched requests without counting replayed usage',async()=>{
+  const home=await mkdtemp(join(tmpdir(),'phases-'));
+  try {
+    const dir=join(home,'sessions','2026','12','15');
+    await mkdir(dir,{recursive:true});
+    const records:string[]=[];
+    let time=now-3600000;
+    const emit=(type:string,payload:unknown)=>records.push(JSON.stringify({timestamp:new Date(time),type,payload}));
+    const start=(turn_id:string,model='demo')=>{
+      emit('event_msg',{type:'task_started',turn_id});
+      emit('turn_context',{model});
+    };
+    const end=(turn_id:string)=>emit('event_msg',{type:'task_complete',turn_id});
+    const receipt=(total_tokens:number,cached_input_tokens:number,input_tokens=100)=>emit('event_msg',{type:'token_count',info:{
+      total_token_usage:{total_tokens},last_token_usage:{input_tokens,cached_input_tokens,output_tokens:0}}});
+    emit('session_meta',{id:'private',timestamp:new Date(time)});
+    start('a'); receipt(100,90); end('a');
+    time+=10_000;
+    start('b'); receipt(100,90); receipt(200,0); receipt(300,95); end('b');
+    time+=30*60_000;
+    start('c'); receipt(400,0); receipt(500,90); end('c');
+    start('d'); receipt(600,0); emit('compacted',{}); receipt(600,0,0); receipt(700,0,0); receipt(800,90); end('d');
+    start('e','other'); receipt(900,0); end('e');
+    emit('event_msg',{type:'context_compacted'});
+    start('f','other'); receipt(1000,0); end('f');
+    await writeFile(join(dir,'rollout-test.jsonl'),records.join('\n'));
+    const {total,diagnostics}=await codexUsage(2,undefined,now,{CODEX_HOME:home});
+    expect(total.requests).toBe(9);
+    expect(diagnostics.counts.drops).toBe(1);
+    expect(diagnostics.high.map(row=>row.firstPhase)).toEqual(expect.arrayContaining(['闲置后恢复','压缩前相邻请求','短间隔续聊']));
+    expect(diagnostics.phases.reduce((n,p)=>n+p.uncached,0)).toBe(total.input-total.cached);
+    expect(Object.fromEntries(diagnostics.phases.map(p=>[p.label,[p.requests,p.drops]]))).toEqual({
+      新会话首请求:[1,0],短间隔续聊:[1,1],闲置后恢复:[1,0],压缩前相邻请求:[1,0],压缩后首请求:[2,0],模型切换:[1,0],回合内后续:[2,0]
+    });
+  } finally {await rm(home,{recursive:true,force:true});}
+});
+
+it('does not infer a new session or comparable cache rates from missing metadata or forks',()=>{
+  for (const prefix of [[],[event('session_meta',{id:'f',forked_from_id:'parent'})],[event('session_meta',{id:'s',source:{subagent:{}}})]]) {
+    const row=parseUsage([...prefix,lines[0]!,usage,usage.replace('99999','100001').replace(':70',':0'),lines[7]!]).items[0]!;
+    expect(row.phases[0]?.label).toBe('起点未知');
+    expect(row.diagnostics.drops).toBe(0);
+  }
+});
+
+it('keeps unmetered provider errors outside usage totals and respects project filtering',async()=>{
+  const home=await mkdtemp(join(tmpdir(),'failed-'));
+  try {
+    const dir=join(home,'sessions','2026','12','15');
+    await mkdir(dir,{recursive:true});
+    const failed=event('event_msg',{type:'task_complete',turn_id:'err',error:{message:
+      JSON.stringify({error:{code:'codex_byok_restricted_by_api_credit_promo'}})}});
+    const records=[...lines,event('event_msg',{type:'task_started',turn_id:'err'}),lines[1]!,failed];
+    for (const f of ['a','b']) await writeFile(join(dir,'rollout-'+f+'.jsonl'),records.join('\n'));
+    const result=await codexUsage(24,'/private-dir',now,{CODEX_HOME:home});
+    expect(result.total.turns).toBe(1);
+    expect(result.diagnostics).toMatchObject({missingUsage:1,missingRestricted:1,counts:{first:30},high:[{uncached:30}]});
+    expect((await codexUsage(24,'/other',now,{CODEX_HOME:home})).diagnostics.missingUsage).toBe(0);
+    expect(JSON.stringify(result)).not.toContain('private');
+  } finally { await rm(home,{recursive:true,force:true}); }
+});
+
+it('matches wrapped tool outputs within a single turn and clears excerpts across edits',()=>{
+  const call=(id:string,input:string)=>event('response_item',{call_id:id,type:'custom_tool_call',name:'exec',input});
+  const output=(id:string,result:unknown)=>event('response_item',{call_id:id,type:'custom_tool_call_output',
+    output:[{text:'Script completed\nWall time 0.2 seconds\nOutput:\n'+JSON.stringify(result)}]});
+  const read='await tools.exec_command({cmd:"Get-Content src/a.ts"})';
+  const result={exit_code:0,output:'const a = 1;\n'};
+  const scan=parseUsage([...lines.slice(0,3),call('a','tools.mcp__project_context__project_context({})'),
+    output('a',{files:[{path:'src/a.ts',excerpt:{startLine:1,endLine:1,content:'const a = 1;'}}]}),
+    call('b',read),output('b',result),call('c','tools.apply_patch("edit")'),call('d',read),output('d',result),lines[7]!]);
+  expect(scan.items[0]?.overlap).toMatchObject({verifiedReads:1,unknownReads:1,overlapLines:1});
+});
+
 it('skips unfinished, aborted and malformed samples',()=>{
   expect(parseUsage(lines.slice(0,-1)).items).toHaveLength(0);
   expect(parseUsage([...lines.slice(0,-1),event('event_msg',{type:'turn_aborted'}),lines.at(-1)!]).items).toHaveLength(0);

@@ -43,6 +43,12 @@ function rankReleaseFiles(files: ReturnType<typeof collectProjectContext>['files
 type Item = { projectId: string; [key: string]: unknown };
 type Group = Record<'files'|'warnings'|'evidence', Item[]> & { notes?: Set<Item>; excerpts?: ReturnType<typeof batchExcerpts>; rules?: Set<Item> };
 
+// Only the informational notice emitted after a successful later run is exempt.
+// batchExcerpts still verifies every candidate against the current file.
+function historicalOnly(message:unknown) {
+  return typeof message==='string' && /^\d+ historical index failures are retained; latest finished run completed \([\dT:.Z+-]+\)\. Historical failures alone do not establish current index damage\.$/.test(message);
+}
+
 function completedEvidence(db: SqliteDatabase, projectId: string, ids: string[], terms: string[], intent: string) {
   if (intent !== 'resume' && intent !== 'release') return [];
   // Fetch only goals for ranking. Read summaries for selected records only.
@@ -143,7 +149,7 @@ export async function compactContext(app: ProjectContextApp, ids: string[], task
         }
       }
       groups.push({
-        ...(requestedTokens === undefined && !c.warnings.length && (!usage || usage.usedTokens <= usage.windowTokens*.8)
+        ...(requestedTokens === undefined && c.warnings.every(historicalOnly) && (!usage || usage.usedTokens <= usage.windowTokens*.8)
           ? {excerpts:batchExcerpts(db,files,intent,project.rootPath,stats)} : {}),
         rules: new Set(rules),
         notes: new Set(notes),
@@ -168,6 +174,28 @@ export async function compactContext(app: ProjectContextApp, ids: string[], task
   const result = packCompact(groups, projects.map(p=>p.id), intent, requestedTokens, calls, start, usage, boost, anchors, experiment);
   markStage('pack');
   return result;
+}
+
+// Suggested 1-based inclusive windows. Match the 24-line spacing used for
+// secondary hits and never bridge an excerpt already included in this response.
+function missingRanges(file: Item) {
+  const extra = Array.isArray(file.alsoLines) ? file.alsoLines : [];
+  const hits = [file.line, ...extra]
+    .filter((n): n is number => Number.isSafeInteger(n) && n > 0).sort((a,b)=>a-b);
+  const excerpt = file.excerpt as {startLine:number;endLine:number} | undefined;
+  const ranges: [number,number][] = [];
+  for (const line of hits) {
+    let start = Math.max(1,line-5), end = line+18;
+    if (excerpt) {
+      if (line < excerpt.startLine) end = Math.min(end,excerpt.startLine-1);
+      else if (line > excerpt.endLine) start = Math.max(start,excerpt.endLine+1);
+      else continue;
+    }
+    const last = ranges.at(-1);
+    if (last && start <= last[1]+1) last[1] = Math.max(last[1],end);
+    else ranges.push([start,end]);
+  }
+  return ranges;
 }
 
 // Keep the first edge in its original shape. Additional [target, line] pairs
@@ -339,10 +367,33 @@ export function packCompact(groups: Group[], projects: string[], intent: string,
     }
   }
   best.metrics.elapsedMs = Math.round(performance.now()-start);
-  if (automatic && !recovery && !best.warningCount &&
+  const safeForExcerpts = !best.warningCount || (!best.budget.omitted.warnings && groups.every(g=>g.warnings.every(w=>historicalOnly(w.message))));
+  if (automatic && !recovery && safeForExcerpts &&
       (experiment === 'D' || (!best.budget.truncated && !best.budget.shortened))) {
     attachExcerpts(best.files,intent,file => groups[projects.indexOf(file.projectId)]?.excerpts?.get(String(file.path)),
       best.budget,ceiling,size);
+  }
+  // Optional guidance cannot evict evidence, increase the budget or override a
+  // recovery, safeguard or targeted search action.
+  if (automatic && !recovery && best.files.length && !['resume','release'].includes(intent)
+      && best.next === next && !best.budget.truncated && !best.budget.shortened) {
+    const follow = intent === 'debug' ? ' Search missing error symbols with project_search.'
+      : ['modify','develop','impact'].includes(intent) ? ' Check callers and tests before editing.' : '';
+    best.next = (best.warningCount ? 'Check warnings. Batch needed reads from current files at hits.'
+      : 'Use excerpts first. Batch only missing reads at hits.') + follow;
+    if (size()+2 > best.budget.requestedTokens) best.next = next;
+    if (safeForExcerpts && (!usage || usage.usedTokens <= usage.windowTokens*.8)) {
+      const fallback = best.next;
+      best.next = 'Use excerpts first. Batch needed readRanges [first,last] (1-based inclusive).' + follow;
+      const top = best.files.slice(0,3);
+      for (const file of top) {
+        const ranges = missingRanges(file);
+        if (!ranges.length) continue;
+        file.readRanges = ranges;
+        if (size()+2 > best.budget.requestedTokens) delete file.readRanges;
+      }
+      if (!top.some(file=>file.readRanges)) best.next = fallback;
+    }
   }
   while (best.budget.usedTokens !== size()) best.budget.usedTokens = size();
   if (session && best.budget.usedTokens > ceiling) throw new ProjectContextError('CONTEXT_WINDOW_EXHAUSTED','Resume after compaction.');

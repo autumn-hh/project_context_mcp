@@ -23,7 +23,7 @@ export const MONITOR_HTML = String.raw`
         <summary><strong>Codex 用量</strong> <span id="mon-usage-summary"></span></summary>
         <div id="mon-usage-body" hidden>
           <div class="mon-heading">
-            <select id="mon-usage-group" aria-label="用量分组"><option value="periods">历史基线与时段对比</option><option value="workloads">按工具调用次数分层</option><option value="activity">按请求前的工具活动</option><option value="comparison">按是否组装上下文</option><option value="models">按模型</option><option value="days">按日期</option><option value="turns">最近 20 个回合</option></select>
+            <select id="mon-usage-group" aria-label="用量分组"><option value="periods">历史基线与时段对比</option><option value="phases">按会话阶段分析消耗</option><option value="diagnostics">高消耗回合与缓存异常</option><option value="overlap">组装后读取重叠</option><option value="workloads">按工具调用次数分层</option><option value="activity">按请求前的工具活动</option><option value="comparison">按是否组装上下文</option><option value="models">按模型</option><option value="days">按日期</option><option value="turns">最近 20 个回合</option></select>
             <span>仅统计筛选期内开始并完成的回合，组间差异也受模型和任务难度影响。</span>
           </div>
           <div id="mon-usage-table" class="mon-table" tabindex="0" role="region" aria-label="Codex 用量明细"></div>
@@ -270,6 +270,8 @@ ${DETAIL_JS}
     mon("usage").hidden = false;
     mon("usage-body").hidden = true;
     group.onchange = null;
+    var diag = data && data.diagnostics;
+    if (diag && diag.missingUsage) note += " · 另有 " + diag.missingUsage + " 个报错回合缺少用量（含 BYOK 限制 " + diag.missingRestricted + " 个）";
     if (!data || !data.enabled || !total || !total.turns) {
       summary.textContent = !data ? "用量读取失败" : !data.enabled ? "用量统计已关闭" : "没有符合条件的完整回合" + note;
       mon("usage-table").replaceChildren();
@@ -285,7 +287,39 @@ ${DETAIL_JS}
       " · 输出 " + fmt(total.output) + " Token · 估算费用 " + cost(total) + note;
     function draw() {
       var note = mon("usage-period");
-      if (note) note.hidden = !["periods","workloads","activity"].includes(group.value);
+      if (note) note.hidden = !["periods","workloads","activity","diagnostics","overlap","phases"].includes(group.value);
+      if (group.value === "phases") {
+        var fresh = total.input-total.cached;
+        note.textContent = "跨回合间隔至少 30 分钟归入闲置恢复。压缩前相邻指用量回执后 1 秒内紧接压缩事件。分组描述时间关系，无法确定缓存失效原因或压缩费用。";
+        monitorTable("usage-table",["会话阶段","请求","输入","缓存命中率","未缓存输入","未缓存占比","缓存骤降"],
+          ((diag && diag.phases) || []).slice().sort(function(a,b){return b.uncached-a.uncached;}).map(function(p){
+            return [p.label,fmt(p.requests),fmt(p.input),p.input?(100*p.cached/p.input).toFixed(1)+"%":"—",fmt(p.uncached),fresh?(100*p.uncached/fresh).toFixed(1)+"%":"—",fmt(p.drops)];
+          }));
+        return;
+      }
+      if (group.value === "diagnostics" || group.value === "overlap") {
+        if (!diag) { note.textContent = "暂无诊断数据"; mon("usage-table").replaceChildren(); return; }
+        var c = diag.counts;
+        if (group.value === "overlap") {
+          var o = diag.overlap;
+          var share = o.readTokens ? (100*o.overlapTokens/o.readTokens).toFixed(1)+"%" : "样本不足";
+          note.textContent = "组装后未观察到读取的回合 " + diag.withoutRead + "/" + data.assisted.turns + "。连续至少 3 次读取请求的区段 " + c.readRuns +
+            " 个。仅比较同回合可核验的路径、行号与内容。重叠可能来自必要核验。" +
+            (o.ranges==null ? "" : "识别到 "+o.ranges+" 个请求范围，其中 "+o.rankedRanges+" 个路径与组装结果一致，完全相同的范围再次请求 "+o.repeatedRanges+" 次，批量调用 "+o.batchedCalls+" 次。范围仅反映请求意图，复杂脚本可能漏计。") +
+            (o.noContext==null || !o.unknownReads ? "" : "未核验原因（按调用）包括组装结构缺失或无法解析 "+o.noContext+"、无可用片段 "+o.noExcerpt+"、编辑后失效 "+o.edited+"、命令不明确 "+o.ambiguous+"、输出缺失或无效 "+o.missingOutput+"、截断 "+o.truncated+"。") +
+            (o.readTokens && o.overlapTokens/o.readTokens>0.3 ? " 重叠超过 30%，建议核对重复读取范围。" : "");
+          monitorTable("usage-table",["可核验读取","未核验调用","有重叠读取","非空行","重叠行","估算读取 Token","估算重叠 Token","估算未匹配 Token","重叠占比"],
+            [[o.verifiedReads,o.unknownReads,o.excerptReads,o.readLines,o.overlapLines,o.readTokens,o.overlapTokens,o.readTokens-o.overlapTokens].map(fmt).concat(share)]);
+          return;
+        }
+        note.textContent = "首请求未缓存输入 " + fmt(c.first) + "，后续 " + fmt(total.input-total.cached-c.first) +
+          "。每轮首请求可能是续聊。首请求超过 5 万的回合 " + c.largeFirst + " 个，单次超过 2 万的请求 " + c.large + " 次，同模型短间隔可比请求缓存命中率下降超过 30 个百分点 " + c.drops +
+          " 次。明确重试提示 " + c.retries + " 次，提示后首个请求未缓存输入 " + fmt(c.afterRetry) + "，无法单独确定重试费用。工具输出估算超过 8 千的记录 " + c.largeOutputs + " 条。";
+        monitorTable("usage-table",["结束时间（前 20）","首请求阶段","请求","未缓存输入","首请求未缓存","首请求缓存","峰值请求序号","峰值未缓存","缓存骤降","重试提示","组装后读取","异常"],diag.high.map(function(r){
+          return [r.label,r.firstPhase || "—",fmt(r.requests),fmt(r.uncached),fmt(r.first),fmt(r.firstCached),r.peakAt || "—",fmt(r.peak),r.drops,r.retries,r.reads,r.restricted ? "BYOK 限制" : r.errors ? "有错误" : "—"];
+        }));
+        return;
+      }
       if (group.value === "workloads" || group.value === "activity") {
         var tiers = group.value === "workloads", records = data[group.value] || [];
         note.textContent = (tiers ? "按每回合工具调用次数分层，分位数为每回合未缓存输入。调用量仅近似反映工作量。" :

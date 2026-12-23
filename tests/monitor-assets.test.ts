@@ -298,6 +298,18 @@ it("shows Codex usage per completed turn, switches groups and clears stale total
   group.onchange();
   expect(table.mock.calls.at(-1)![2][0]).toEqual(["文件读取","2","30","50.0%","15"]);
   expect(period.textContent).toContain("关联 2 次请求（含混合活动），其中 1 次");
+  const diagnostics={counts:{first:45,largeFirst:0,large:0,drops:1,retries:0,afterRetry:0,largeOutputs:0,readRuns:1},
+    high:[],withoutRead:1,missingUsage:2,missingRestricted:1,overlap:{verifiedReads:2,unknownReads:3,excerptReads:1,readLines:5,overlapLines:2,readTokens:10,overlapTokens:4}};
+  group.value="diagnostics";
+  render({...sample,diagnostics});
+  expect(period.textContent).toContain("首请求未缓存输入 45，后续 15");
+  expect(summary.textContent).toContain("BYOK 限制 1 个");
+  group.value="overlap";
+  group.onchange();
+  expect(table.mock.calls.at(-1)![2][0]).toEqual(["2","3","1","5","2","10","4","6","40.0%"]);
+  group.value="phases";
+  render({...sample,diagnostics:{...diagnostics,phases:[{label:'闲置后恢复',requests:2,input:60,cached:30,uncached:30,drops:0}]}});
+  expect(table.mock.calls.at(-1)![2][0]).toEqual(['闲置后恢复','2','60','50.0%','30','50.0%','0']);
   render({enabled:true,total:{turns:0}});
   expect(body.hidden).toBe(true);
   expect(summary.textContent).toContain("没有符合条件");

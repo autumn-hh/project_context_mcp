@@ -3,6 +3,16 @@ import { withTrace, type CallTrace } from '../src/monitor/trace.js';
 import { packCompact } from '../src/context/compact-context.js';
 import { estimateTokens } from '../src/context/context-service.js';
 
+it('keeps historical failure notices without suppressing verified excerpts after recovery',()=>{
+  const message='1 historical index failures are retained; latest finished run completed (2026-12-23T07:03:22.247Z). Historical failures alone do not establish current index damage.';
+  const run=(messages:string[])=>packCompact([{files:[{projectId:'a',path:'a.ts',line:1}],evidence:[],
+    excerpts:new Map([['a.ts',{startLine:1,endLine:1,content:'x'}]]),warnings:messages.map(message=>({projectId:'a',message}))}],['a'],'modify',undefined,1,performance.now());
+  const recovered=run([message]);
+  expect(recovered.warningCount).toBe(1);
+  expect(recovered.files[0]?.excerpt).toBeDefined();
+  expect(run([message,'Tracking unavailable']).files[0]?.excerpt).toBeUndefined();
+});
+
 it('adds optional line hints only from spare automatic budget without displacing evidence',()=>{
   const file = {projectId:'a',path:'main.ts',line:10};
   const g = {files:[file],warnings:[],evidence:[{projectId:'a',kind:'constraint',preview:'keep'}]};
@@ -14,6 +24,31 @@ it('adds optional line hints only from spare automatic budget without displacing
   expect(r.evidence).toEqual(g.evidence);
   expect(r.budget.usedTokens).toBe(estimateTokens(JSON.stringify(r)));
   expect(r.budget.usedTokens).toBeLessThanOrEqual(r.budget.requestedTokens);
+});
+
+it('batches uncovered windows, merging neighbors without rereading supplied excerpts',()=>{
+  const files = [30,20,1,8].map((line,i)=>({projectId:'a',path:i+'.ts',line}));
+  const anchors = new Map([[files[0]!,[54,6]],[files[1]!,[44,68]]]);
+  const excerpts = new Map([['0.ts',{startLine:23,endLine:49,content:'x'}]]);
+  const r = packCompact([{files,excerpts,warnings:[],evidence:[]}],['a'],'modify',undefined,1,performance.now(),undefined,0,anchors);
+  expect(r.next).toContain('Batch needed readRanges');
+  expect(r.next).toContain('callers and tests');
+  expect(r.files.map(f=>f.readRanges)).toEqual([[[1,22],[50,72]],[[15,86]],[[1,19]],undefined]);
+  expect(r.budget.usedTokens).toBe(estimateTokens(JSON.stringify(r)));
+  expect(r.budget.usedTokens).toBeLessThanOrEqual(r.budget.requestedTokens);
+});
+
+it('does not recommend stale ranges or replace recovery and fixed-budget instructions',()=>{
+  const run = (intent:string, cap?:number, warn=false)=>packCompact([{
+    files:[{projectId:'a',path:'a.ts',line:2}],warnings:warn?[{projectId:'a',message:'stale'}]:[],evidence:[],
+    excerpts:new Map([['a.ts',{startLine:1,endLine:3,content:'a'}]])
+  }],['a'],intent,cap);
+  expect(run('modify').next).toContain('Use excerpts first');
+  expect(run('modify',undefined,true).next).toContain('Check warnings');
+  for (const r of [run('modify'),run('locate',1000),run('modify',undefined,true),run('resume'),run('release')]) {
+    expect(r.files[0]).not.toHaveProperty('readRanges');
+    expect(r.next).not.toContain('readRanges');
+  }
 });
 
 it('recovers safeguards only when the automatic session has room and the retry helps', () => {

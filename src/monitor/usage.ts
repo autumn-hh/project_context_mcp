@@ -2,6 +2,9 @@ import { readdir, realpath, stat, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, normalize, resolve } from 'node:path';
 import { z } from 'zod/v4';
+import { RequestCost, UsageTimeline, summarizeCosts } from './request-cost.js';
+import { ReadOverlap, overlapStats } from './read-overlap.js';
+import { estimateTokens } from '../context/context-service.js';
 
 const rates = z.record(z.string(), z.tuple([z.number().nonnegative(), z.number().nonnegative(), z.number().nonnegative()]));
 const day = 86400000;
@@ -10,8 +13,9 @@ function stats(label: string) {
 }
 type Stats = ReturnType<typeof stats>;
 type Activity = {label:string;requests:number;uncached:number};
-type Turn = Stats & {id:string;start:number; end:number; cwd:string; model:string; calls:number; activity:Record<string,Activity>};
-type Scan = {items:Turn[]; partial:boolean};
+type Turn = Stats & {id:string;start:number; end:number; cwd:string; model:string; calls:number; activity:Record<string,Activity>;
+  diagnostics:RequestCost['stats']; phases:RequestCost['phases']; overlap:ReturnType<typeof overlapStats>};
+type Scan = {items:Turn[]; partial:boolean; failures?:Turn[]};
 function pathKey(path:string) {
   return process.platform === 'win32' ? normalize(path).toLowerCase() : normalize(path);
 }
@@ -118,39 +122,61 @@ function observe(t:Turn, name:string, input:string) {
 
 export function parseUsage(lines: Iterable<string>): Scan {
   const items:Turn[] = [];
+  const failures:Turn[] = [];
+  let cost = new RequestCost(), overlap = new ReadOverlap();
+  let timeline = new UsageTimeline();
   let partial = false, previous = -1, id = '', sessionStart = 0;
   let turn:Turn|undefined;
   let pending = 0, pendingRead = false, previousRead = false;
   for (const line of lines) {
-    if (!/"(?:session_meta|turn_context|task_started|task_complete|turn_aborted|token_count|custom_tool_call|function_call)"/.test(line)) continue;
+    if (!/"(?:session_meta|turn_context|task_started|task_complete|turn_aborted|token_count|compacted|context_compacted|custom_tool_call|function_call|custom_tool_call_output|function_call_output|error|stream_error)"/.test(line)) {
+      cost.nextRecord();
+      continue;
+    }
     try {
       const {type,timestamp,payload:p} = JSON.parse(line);
       const at = Date.parse(timestamp);
+      const compact = type==='compacted' || (type==='event_msg' && p?.type==='context_compacted');
+      cost.nextRecord(compact && p && at>=sessionStart ? at : undefined);
       if (!p || !Number.isFinite(at)) continue;
       if (type === 'session_meta') {
         sessionStart = Date.parse(p.timestamp) || at;
+        timeline = new UsageTimeline(!!(p.id || p.session_id) && !p.forked_from_id && !p.source?.subagent && p.thread_source!=='subagent');
+        previous = -1;
         turn = undefined;
         continue;
       }
       if (at < sessionStart) continue;
+      if (compact) {
+        timeline.compact();
+        continue;
+      }
       if (type === 'event_msg' && p.type === 'task_started') {
         id = p.turn_id;
         pending = 0;
         pendingRead = previousRead = false;
-        turn = {...stats(''),id,start:at,end:0,cwd:'',model:'unknown',turns:1,calls:0,activity:{}};
+        cost = new RequestCost();
+        overlap = new ReadOverlap();
+        turn = {...stats(''),id,start:at,end:0,cwd:'',model:'unknown',turns:1,calls:0,activity:{},diagnostics:cost.stats,phases:cost.phases,overlap:overlap.stats};
+      } else if (turn && type === 'event_msg' && ['error','stream_error'].includes(p.type) && (!p.turn_id || p.turn_id===id)) {
+        cost.event(p.type,p.message);
       } else if (type === 'event_msg' && p.type === 'token_count') {
         const total = p.info?.total_token_usage?.total_tokens;
         if (!Number.isSafeInteger(total) || total === previous) continue;
         previous = total;
-        if (!turn) continue;
         const u = p.info?.last_token_usage;
+        if (u?.input_tokens===0 && u.cached_input_tokens===0 && u.output_tokens===0) continue;
+        if (!turn) { timeline = new UsageTimeline(); continue; }
         const label = activityLabels[pending] ?? '多类工具';
         pending = 0;
         if (!u || ![u.input_tokens,u.cached_input_tokens,u.output_tokens].every(n=>Number.isSafeInteger(n) && n>=0) || u.cached_input_tokens>u.input_tokens) {
           partial = true;
+          timeline = new UsageTimeline();
           pendingRead = previousRead = false;
           continue;
         }
+        const phase = timeline.classify(turn.requests,turn.start,at,turn.model,u.input_tokens,u.cached_input_tokens);
+        cost.request(turn.requests,u.input_tokens,u.cached_input_tokens,pendingRead,at,phase);
         if (pendingRead) {
           turn.readRequests++;
           if (previousRead) turn.consecutiveReads++;
@@ -167,7 +193,17 @@ export function parseUsage(lines: Iterable<string>): Scan {
       } else if (turn && type === 'turn_context' && (!p.turn_id || id === p.turn_id)) {
         if (typeof p.cwd === 'string' && p.cwd.trim()) turn.cwd = pathKey(p.cwd);
         if (typeof p.model === 'string' && /^[\w.:-]{1,100}$/.test(p.model)) turn.model = p.model;
+      } else if (turn && type === 'response_item' && ['custom_tool_call_output','function_call_output'].includes(p.type)) {
+        overlap.observe(p);
+        const blocks = Array.isArray(p.output) ? p.output : [{text:p.output}];
+        let size = 0;
+        for (const block of blocks) {
+          if (typeof block?.text !== 'string') continue;
+          size += block.text.length>32000 ? 8001 : estimateTokens(block.text);
+          if (size>8000) { cost.stats.largeOutputs++; break; }
+        }
       } else if (turn && type === 'response_item' && ['custom_tool_call','function_call'].includes(p.type)) {
+        overlap.observe(p);
         const before = turn.reads;
         const input = p.input ?? p.arguments ?? '';
         pending |= observe(turn,p.name,typeof input === 'string' ? input : JSON.stringify(input));
@@ -175,21 +211,27 @@ export function parseUsage(lines: Iterable<string>): Scan {
       } else if (type === 'event_msg' && p.type === 'turn_aborted') {
         turn = undefined;
       } else if (turn && type === 'event_msg' && p.type === 'task_complete') {
+        if (p.error) cost.event('error',p.error.message ?? p.error);
         if (id && id === p.turn_id && turn.requests && at >= turn.start) {
           turn.end = at;
           items.push(turn);
+        } else if (id && id===p.turn_id && !turn.requests && cost.stats.errors && at>=turn.start) {
+          turn.end = at;
+          failures.push(turn);
+          partial = true;
         } else partial = true;
         turn = undefined;
       }
-    } catch { partial = true; }
+    } catch { cost.nextRecord(); partial = true; }
   }
-  return {items,partial};
+  return {items,partial,...(failures.length ? {failures} : {})};
 }
 
 // Bound the work per snapshot. Reuse parsed counters for unchanged files across refreshes.
 const cache = new Map<string,{mtime:number;size:number;result:Scan}>();
 async function scan(home:string, now:number):Promise<Scan> {
   const items:Turn[] = [];
+  const failures:Turn[] = [];
   let partial = false;
   const files:{path:string;mtime:number;size:number}[] = [];
   const base = await realpath(join(home,'sessions'));
@@ -218,6 +260,7 @@ async function scan(home:string, now:number):Promise<Scan> {
     const old = cache.get(path);
     if (old && old.mtime===mtime && old.size===size && bytes===size) {
       items.push(...old.result.items);
+      failures.push(...(old.result.failures ?? []));
       partial ||= old.result.partial;
       continue;
     }
@@ -232,12 +275,13 @@ async function scan(home:string, now:number):Promise<Scan> {
         const result = parseUsage(lines);
         if (bytes===size && bytesRead===bytes) cache.set(path,{mtime,size,result});
         items.push(...result.items);
+        failures.push(...(result.failures ?? []));
         partial ||= result.partial;
       } finally { await file.close(); }
     } catch { partial=true; }
   }
   for (const path of cache.keys()) if (!keep.has(path)) cache.delete(path);
-  return {items,partial};
+  return {items,partial,failures};
 }
 
 function matchedBaseline(current:Map<string,Stats>, previous:Map<string,Stats>) {
@@ -385,5 +429,8 @@ export async function codexUsage(hours:number, root?:string, now=Date.now(), env
   const {adaptive,workloads,activity} = evaluateUsage(available,start,span,total,source.partial);
   const baseline = {total:previous, assistedTurns:previousAssisted, recheckedTurns:previousRechecked, crossing,adaptive,
     matched:matchedBaseline(currentGroups,previousGroups)};
-  return {enabled,partial:source.partial,total,assisted,other,recheckedTurns,baseline,workloads,activity,models:[...models.values()],days:[...days.values()],turns};
+  const missing = new Map((source.failures ?? []).filter(t=>!unique.has(t.id) && t.start>=start && t.end<=now && (!cwd || t.cwd===cwd)).map(t=>[t.id,t]));
+  const diagnostics = {...summarizeCosts(selected.filter(t=>t.start>=start)), missingUsage:missing.size,
+    missingRestricted:[...missing.values()].filter(t=>t.diagnostics.restricted).length};
+  return {enabled,partial:source.partial,total,assisted,other,recheckedTurns,baseline,workloads,activity,diagnostics,models:[...models.values()],days:[...days.values()],turns};
 }
