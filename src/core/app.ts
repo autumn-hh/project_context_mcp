@@ -613,7 +613,7 @@ export class ProjectContextApp {
   }
 
   startTask(projectId: string, goal: string, options: Parameters<typeof startTask>[2] = {}): TaskRecord {
-    return this.withDb(projectId, (db) => startTask(db, goal, options));
+    return this.withDb(projectId, (db) => startTask(db, goal, {...options,requestScope:projectId}));
   }
 
   dispatchTask(projectId: string, input: Parameters<typeof dispatchTask>[1]) {

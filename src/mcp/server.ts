@@ -25,7 +25,9 @@ import { partialFiles, partialHits, partialWarning, retrievalReady } from '../co
 import { briefCleanupResult, maintenancePolicySchema, retentionDaysSchema } from "../maintenance/storage-maintenance.js";
 import { withBriefProtection } from "../indexing/content-protection.js";
 import { taskQuerySchema } from "../tasks/task-query.js";
-import { claimTaskInstructionSchema, resolveTaskInstructionSchema } from "../tasks/task-dispatch.js";
+import {discoverProjects,discoverSchema} from '../projects/project-discover.js';
+import { claimTaskInstructionSchema, resolveTaskInstructionSchema, dispatchTaskSchema } from "../tasks/task-dispatch.js";
+import {planShape,reconcilePlan} from '../tasks/task-plan.js';
 import { taskWorkflowShape } from '../tasks/task-workflow.js';
 import { SYNC_TABLES } from "../storage/sync/event-store.js";
 import { searchWithEmbeddings, semanticCodeHits } from "../search/embeddings.js";
@@ -207,6 +209,11 @@ export function createMcpServer({ legacyTools = false, development = false, dail
     inputSchema: { includeArchived: z.boolean().default(false) },
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, ({ includeArchived }) => withApp((app) => app.projects.list(includeArchived)));
+
+  register('project_discover', {
+    description:'Rank active projects by request terms in project metadata, tasks, active memories, reviewed aliases and symbols. Returns matching terms and IDs only. Check partial before concluding no match.',
+    inputSchema:discoverSchema.shape,outputSchema,annotations:{readOnlyHint:true,idempotentHint:true},
+  },input=>withApp(app=>discoverProjects(app.projects.list(false),id=>app.projects.projectDatabase(id,{readonly:true}),input)));
 
   register("project_update", {
     description: "Update mutable project metadata without changing its root path.",
@@ -666,29 +673,41 @@ export function createMcpServer({ legacyTools = false, development = false, dail
   register("task_start", {
     description: "Start a persistent task with an acceptance goal. Defaults to executing; use backlog for unscheduled work. Waiting/paused require waitingReason; pause only on explicit user instruction.",
     outputSchema,
-    inputSchema: { projectId: z.string().min(1), goal: z.string().min(1), ...taskWorkflowShape },
+    inputSchema: { projectId: z.string().min(1), goal: z.string().min(1),
+      requestId:z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:/-]+$/).optional().describe('Stable per-project start key. Retry with the same goal and workflow to retrieve current state.'),
+      ...taskWorkflowShape },
     annotations: { idempotentHint: false },
-  }, ({ projectId, goal, ...workflow }) => withApp((app) => app.startTask(projectId, goal, { source: "mcp", ...workflow })));
+  }, ({ projectId, goal, requestId, ...workflow }) => withApp((app) => app.startTask(projectId, goal, { source: "mcp", ...workflow, ...(requestId && {requestId}) })));
 
   register("task_checkpoint", {
     description: "Patch a task checkpoint atomically: omitted fields are preserved; supplied arrays replace the whole field and [] clears it. Record stage, next actions and acceptance evidence. Reuse requestId only for an identical retry. Closed tasks require task_reopen before changing required work or verification.",
     outputSchema,
-    inputSchema: { projectId: z.string().min(1), taskId: z.string().min(1), requestId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:/-]+$/).optional(), ...checkpointSchema },
+    inputSchema: { projectId: z.string().min(1), taskId: z.string().min(1), expectedRevision:z.number().int().min(0).optional(), requestId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:/-]+$/).optional(), ...checkpointSchema },
     annotations: { idempotentHint: true },
-  }, ({ projectId, taskId, requestId, verification, ...checkpoint }) => withApp((app) => ({ ...app.checkpoint(
+  }, ({ projectId, taskId, requestId, expectedRevision, verification, ...checkpoint }) => withApp((app) => ({ ...app.checkpoint(
     projectId,
     taskId,
     { ...checkpoint, ...(verification !== undefined ? {verification:verification.map(item => ({command:item.command,status:item.status,...(item.summary !== undefined ? {summary:item.summary} : {})}))} : {}) },
-    { source: "mcp", ...(requestId ? { requestId } : {}) },
+    { source: "mcp", ...(expectedRevision!==undefined?{expectedRevision}:{}), ...(requestId ? { requestId } : {}) },
   ), ...inboxHint(app, projectId, taskId) })));
 
+  register('task_plan',{
+    description:'Register or reconcile a cross-project DAG. Repeat identical requestId and nodes to release ready tasks into backlog. One node per active project. after contains upstream project IDs.',
+    outputSchema,inputSchema:planShape,
+  },input=>withApp(app=>reconcilePlan(app,input)));
+
   register("task_instruction", {
-    description: "Claim project queue work using a stable workerId; taskId and instructionId optionally target a follow-up. Resolve requires taskId, instructionId, the same workerId and result evidence. CodeTerminal-bound tasks are handled by their execution environment.",
+    description: "Append with taskId, text and stable requestId. Claim with workerId. Resolve with taskId, instructionId, same workerId and result. Bound sessions handle their own delivery.",
     outputSchema, inputSchema: {
-      action: z.enum(["claim", "resolve"]), projectId: z.string().min(1), ...claimTaskInstructionSchema.shape,
+      action: z.enum(["append", "list", "claim", "resolve"]), projectId: z.string().min(1), ...claimTaskInstructionSchema.partial().shape,
+      text:dispatchTaskSchema.shape.text.optional(),requestId:dispatchTaskSchema.shape.requestId.optional(),
       result: resolveTaskInstructionSchema.shape.result.optional(),
     },
-  }, ({ action, projectId, ...input }) => withApp(app => action === "claim"
+  }, ({ action, projectId, ...input }) => withApp(app => action === 'list'
+    ? app.listTaskInstructions(projectId,claimTaskInstructionSchema.pick({taskId:true}).required().parse(input).taskId)
+    : action === 'append'
+    ? app.dispatchTask(projectId,dispatchTaskSchema.pick({taskId:true,text:true,requestId:true}).required().parse(input))
+    : action === "claim"
     ? app.claimTaskInstruction(projectId, claimTaskInstructionSchema.parse(input))
     : app.resolveTaskInstruction(projectId, resolveTaskInstructionSchema.parse(input))));
 

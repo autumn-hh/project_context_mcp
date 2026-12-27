@@ -119,10 +119,11 @@ Codex 线程启动、更新或重新打开执行中或待验收任务后，每 1
 | --- | --- |
 | `task_list` | 按项目与状态快速查看任务，避免重复立项。 |
 | `task_query` | 需要跨项目检索、按阶段筛选、排序或分页时使用。 |
-| `task_start` | 建立有目标和验收条件的任务。未排期工作设为 backlog。 |
-| `task_checkpoint` | 写入进展、风险和验证证据。省略字段保留原值，数组整体替换，空数组清空。 |
+| `task_start` | 建立有目标和验收条件的任务。未排期工作设为 backlog。可选 requestId 按项目和来源去重。同一编号与相同初始参数返回当前状态，参数冲突拒绝，省略编号仍会新建。 |
+| `task_checkpoint` | 写入进展、风险和验证证据。省略字段保留原值，数组整体替换，空数组清空。expectedRevision 可拒绝过期写入。 |
 | `task_history` | 读取历史快照，最新 sequence 可用作 expectedRevision，防止覆盖并发更新。 |
-| `task_instruction` | 队列工作者用固定 workerId 领取指令并回报结果。 |
+| `task_instruction` | append 用 taskId、text 和 requestId 幂等追加，list 按 taskId 查看指令与回执，claim 和 resolve 用固定 workerId 领取和回报。 |
+| `task_plan` | requestId 和 nodes 定义跨项目任务，每项包含 projectId、goal 和前置项目列表 after。用原参数再次调用以释放已满足依赖的待办。 |
 | `task_complete` | 写入最终结论，清空下一步和阻塞，验收与验证通过后完成。 |
 | `task_cancel` | 明确取消任务并保留历史。 |
 | `task_reopen` | 提供重开原因、最新修订号和请求 ID，恢复已关闭任务的验收。 |
@@ -149,6 +150,7 @@ Codex 线程启动、更新或重新打开执行中或待验收任务后，每 1
 
 | 工具 | 何时调用 |
 | --- | --- |
+| `project_discover` | 默认本地工具集按 query 检索未归档项目的名称、路径、任务目标与摘要、有效记忆、已审核实体别名及符号。limit 默认 6，最多 20。分数仅用于排序。返回命中词、来源类别和 ID。partial 表示覆盖不完整，warnings 给出受影响的项目 ID。 |
 | `project_list` | 查已登记项目及 ID，可选包含归档。 |
 | `project_update` | 更新项目显示名称。 |
 | `project_relocate` | 代码目录已搬迁时更新登记路径，磁盘文件保持原位。 |

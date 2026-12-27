@@ -354,7 +354,7 @@ describe("Project Context MCP", () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
       const tools = await client.listTools();
-      expect(tools.tools).toHaveLength(53);
+      expect(tools.tools).toHaveLength(55);
       for (const path of ['README.md', 'README.en.md', 'docs/project-introduction.md']) {
         const readme = await readFile(path, 'utf8');
         const heading = /^## MCP (?:工具|Tools).*$/m.exec(readme);
@@ -439,7 +439,10 @@ describe("Project Context MCP", () => {
       await call(client, "memory_candidate_accept", { projectId, candidateId: object(candidates[0]).id });
       await call(client, "memory_candidate_reject", { projectId, candidateId: object(candidates[1]).id });
 
-      const started = await call(client, "task_start", { projectId, goal: "Finish MCP contract tests" });
+      const startInput={projectId,goal:'Finish MCP contract tests',requestId:'wb:case1'};
+      const started = await call(client, 'task_start', startInput);
+      expect(await call(client,'task_start',startInput)).toEqual(started);
+      expect((await client.callTool({name:'task_start',arguments:{...startInput,goal:'changed'}})).isError).toBe(true);
       const taskId = object(started).id as string;
       await call(client, "task_checkpoint", {
         projectId, taskId, summary: "In progress", completed: ["Tools"], next: ["Resources"],
@@ -451,6 +454,7 @@ describe("Project Context MCP", () => {
       await call(client, "task_checkpoint", { ...checkpointRetry, requestId: "mcp-checkpoint-2", summary: "Newer progress" });
       const replayed = object(await call(client, "task_checkpoint", checkpointRetry));
       expect(object(replayed.checkpoint).summary).toBe("Newer progress");
+      expect(object(object(await call(client,'task_start',startInput)).checkpoint).summary).toBe('Newer progress');
       expect(object(replayed.checkpoint).next).toEqual(['Resources']);
       const premature=await client.callTool({name:'task_complete',arguments:{projectId,taskId}});
       expect(premature.isError).toBe(true);
@@ -461,6 +465,8 @@ describe("Project Context MCP", () => {
       const taskPage = object(await call(client, "task_query", { projectId, q: "contract", status: "all", limit: 1 }));
       expect(taskPage.total).toBe(1);
       expect(object(array(taskPage.items)[0]).projectId).toBe(projectId);
+      const matches=object(await call(client,'project_discover',{query:'contract'}));
+      expect(array(matches.items)).toContainEqual(expect.objectContaining({projectId}));
       const conflict = await client.callTool({ name: "task_checkpoint", arguments: { ...checkpointRetry, summary: "Different request payload" } });
       expect(conflict.isError).toBe(true);
       expect(JSON.stringify(conflict.content)).toContain("TASK_REQUEST_CONFLICT");
@@ -561,7 +567,7 @@ describe("Project Context MCP", () => {
     const client = new Client({ name: "stdio-test", version: "1.0.0" });
     try {
       await client.connect(transport);
-      expect((await client.listTools()).tools).toHaveLength(53);
+      expect((await client.listTools()).tools).toHaveLength(55);
       const status = await client.callTool({ name: "storage_status", arguments: {} });
       expect(status.structuredContent).toMatchObject({ result: { configured: true } });
     } finally {
@@ -587,6 +593,30 @@ describe("Project Context MCP", () => {
       expect(await call(client, "task_instruction", { ...context, action: "claim" })).toMatchObject({ id: instruction.id, status: "claimed" });
       expect(await call(client, "task_instruction", { ...context, action: "resolve", taskId, instructionId: instruction.id, result: "verified" }))
         .toMatchObject({ id: instruction.id, status: "done", result: "verified" });
+      const append={action:'append',projectId:project.id,taskId,text:'verify again',requestId:'follow-1'};
+      const receipt=await call(client,'task_instruction',append);
+      expect(await call(client,'task_instruction',append)).toEqual(receipt);
+      for(const args of [{...append,text:'changed'},{...append,taskId:undefined},{...append,workerId:'invalid'}])
+        expect((await client.callTool({name:'task_instruction',arguments:args})).isError).toBe(true);
+      const plan={requestId:'plan-1',nodes:[{projectId:project.id,after:[],goal:'verify'}]};
+      expect(await call(client,'task_plan',plan)).toMatchObject({items:[{stage:'backlog'}]});
+      const secondRoot=join(tempRoot,'second');
+      await mkdir(secondRoot);
+      const second=await app.openProject(secondRoot);
+      const pair={requestId:'pair',nodes:[{projectId:second.id,goal:'consumer',after:[project.id]},...plan.nodes]};
+      const graph=async()=>array(object(await call(client,'task_plan',pair)).items).map(object);
+      const initial=await graph();
+      expect(initial).toMatchObject([{stage:'backlog'},{stage:'waiting',blockedBy:[project.id]}]);
+      expect(await graph()).toEqual(initial);
+      const upstream=initial[0]!.taskId as string;
+      const stale={projectId:project.id,taskId:upstream,expectedRevision:0,stage:'executing'};
+      expect((await client.callTool({name:'task_checkpoint',arguments:stale})).isError).toBe(true);
+      app.completeTask(project.id,upstream,{summary:'ok',stage:'acceptance',acceptance:[{criterion:'check',status:'passed',evidence:'tests'}]});
+      expect(await graph()).toMatchObject([{status:'completed'},{stage:'backlog',blockedBy:[]}]);
+      app.reopenTask(project.id,upstream,'revision',{requestId:'rev',expectedRevision:app.taskDetail(project.id,upstream).revision});
+      expect((await graph())[1]).toMatchObject({stage:'waiting',blockedBy:[project.id]});
+      expect(await call(client,'task_instruction',{action:'list',projectId:project.id,taskId})).toMatchObject([{status:'pending'},{status:'done'}]);
+      expect((await client.callTool({name:'task_plan',arguments:{...plan,nodes:[{...plan.nodes[0],after:[project.id]}]}})).isError).toBe(true);
       for (const args of [{ action: "stop" }, { action: "list", projectId: project.id }, { action: "stop", projectId: project.id, initialIndex: false }]) {
         expect((await client.callTool({ name: "project_watch", arguments: args })).isError).toBe(true);
       }
@@ -600,7 +630,7 @@ describe("Project Context MCP", () => {
     try {
       await client.connect(transport);
       const names = (await client.listTools()).tools.map(tool => tool.name);
-      expect(names).toHaveLength(61);
+      expect(names).toHaveLength(63);
       expect(await call(client,'project_build_info',{})).toMatchObject({
         version:client.getServerVersion()?.version,capabilities:{codeOnlySearch:true,modelView:true},
       });

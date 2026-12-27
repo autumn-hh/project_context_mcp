@@ -62,7 +62,7 @@ Codex / Claude Code / Cursor 等 MCP 客户端
 
 ## MCP 工具链
 
-项目当前提供 53 个本地 stdio MCP 工具。以下清单覆盖项目管理、记忆、同步和任务工作流。记忆图谱与实体审核见 [使用说明](memory-graph.md)，团队 HTTP 工具按角色提供，见 [团队服务](team-service.md)。
+项目当前提供 55 个本地 stdio MCP 工具。以下清单覆盖项目管理、记忆、同步和任务工作流。记忆图谱与实体审核见 [使用说明](memory-graph.md)，团队 HTTP 工具按角色提供，见 [团队服务](team-service.md)。
 
 ### 存储与项目管理
 
@@ -71,6 +71,7 @@ Codex / Claude Code / Cursor 等 MCP 客户端
 | `project_build_info` | 查看当前服务版本与集成能力 |
 | `storage_status` | 检查持久化存储是否已配置 |
 | `project_open` | 注册或重新打开项目，并返回项目 ID |
+| `project_discover` | 按历史任务、有效记忆、审核别名、项目和符号查找活跃项目 |
 | `project_list` | 列出项目，可选择包含已归档项目 |
 | `project_update` | 修改项目显示名称 |
 | `project_archive` | 归档项目；传 `archived: false` 恢复项目登记 |
@@ -160,7 +161,8 @@ user 全局约束
 | --- | --- |
 | `task_start` | 创建一个可跨会话持续的项目任务 |
 | `task_checkpoint` | 保存任务进度、验证结果、风险和下一步 |
-| `task_instruction` | 传 `action: "claim"` 领取 Web 项目队列任务或任务补充；传 `action: "resolve"` 以同一代理身份回写结果 |
+| `task_plan` | 按前置项目的完成状态释放联合待办 |
+| `task_instruction` | 用 append 幂等追加，传 `action: "claim"` 领取 Web 项目队列任务或任务补充；传 `action: "resolve"` 以同一代理身份回写结果 |
 | `task_list` | 查询进行中或已完成的任务 |
 | `task_query` | 按目标/当前摘要、状态和时间排序分页查询单项目或跨项目任务，支持已取消与归档筛选；返回部分读取警告 |
 | `task_history` | 分页查看任务事件与完整检查点快照，明确区分旧数据迁移快照 |

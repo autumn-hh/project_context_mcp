@@ -466,7 +466,7 @@ Update the calls in your client configuration and reconnect the stdio server to 
 | `project_unarchive` | `project_archive` with `archived: false` |
 | `sync_push`, `sync_pull` | `sync_transfer` with `direction: "push"` or `"pull"` |
 
-## MCP Tools (53, local stdio)
+## MCP Tools (55, local stdio)
 
 Use `project_build_info` for the running version and capabilities. In `project_search`, `codeOnly: true` excludes memories and `view: "model"` returns source locations only.
 
@@ -477,6 +477,7 @@ Use `--development-tools` for an optional 23-tool development profile. See the [
 - `project_search_enhanced`, `project_definition` (explicit local configuration required)
 
 - `storage_status`
+- `project_discover` ranks projects using matching terms from past work.
 - `project_open`, `project_list`, `project_update`, `project_archive`, `project_relocate`
 - `project_delete`, `project_restore`, `project_restore_encrypted`
 - `project_find_files` ranks unique files by task, path or symbol. Returns 15 files by default with reasons and up to three line ranges per file.
@@ -489,7 +490,7 @@ Use `--development-tools` for an optional 23-tool development profile. See the [
 - `memory_knowledge`: list, propose and explicitly review local entities, aliases and relationships with original quotations. The memory graph includes an entity review form; accepted aliases can contribute to task context. No additional service or model dependency is required. See [memory graph](docs/memory-graph.md).
 - `memory_candidates`, `memory_candidate_accept`, `memory_candidate_reject`
 - `user_memory_remember`, `user_memory_list`, `user_memory_update_status`
-- `task_start`, `task_checkpoint`, `task_list`, `task_query`, `task_history`, `task_complete`, `task_cancel`, `task_reopen`, `task_instruction`
+- `task_plan`, `task_start`, `task_checkpoint`, `task_list`, `task_query`, `task_history`, `task_complete`, `task_cancel`, `task_reopen`, `task_instruction`
 
 `project_index` returns symbol/relation totals, stale memory IDs, newly generated candidates, and Git metadata. The indexer and watcher skip common cross-language compiler artifacts, including C/C++ `.d` dependency files, `.o/.obj` objects, `.a/.lib` static libraries, precompiled headers, Java/Python bytecode, and coverage or profiling output. Git evidence is preferred when available; projects without Git can still generate candidates from added or changed indexed knowledge documents. Each completed task generates at most one candidate, preferring its summary, then its first risk, then its first explicitly durable completed item, so routine execution records do not become multiple review items. It never returns or stores the full diff. Candidate memories remain review-only until `memory_candidate_accept` is called.
 

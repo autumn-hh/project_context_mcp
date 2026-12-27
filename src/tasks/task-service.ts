@@ -62,17 +62,27 @@ const emptyCheckpoint = (): TaskCheckpoint => ({
   completed: [], next: [], changedFiles: [], verification: [], blockers: [], risks: [],
 });
 
-export function startTask(db: SqliteDatabase, goal: string, options: { source?: string } & TaskWorkflow = {}): TaskRecord {
+export function startTask(db: SqliteDatabase, goal: string, options: { source?: string; requestId?: string; requestScope?:string } & TaskWorkflow = {}): TaskRecord {
   const source = validateIdentifier(options.source ?? "local", "source", 80);
+  const key = options.requestId === undefined ? undefined : createHash('sha256')
+    .update(canonicalJson([options.requestScope,source,validateIdentifier(options.requestId,'requestId',128)])).digest('hex');
   const timestamp = nowIso();
   const task: TaskRecord = {
-    id: createId("task"), goal: goal.trim(), status: "in_progress", checkpoint: emptyCheckpoint(),
+    id: key ? 'task_'+key.slice(0,32) : createId("task"), goal: goal.trim(), status: "in_progress", checkpoint: emptyCheckpoint(),
     createdAt: timestamp, updatedAt: timestamp, completedAt: null,
   };
   if (!task.goal) throw new ProjectContextError("INVALID_TASK", "Task goal is required.");
   task.checkpoint = { ...task.checkpoint, stage: 'executing', ...workflow(options) };
   validateWorkflow(task.checkpoint);
   return db.transaction(() => {
+    if (key && db.prepare('SELECT 1 FROM tasks WHERE id=?').get(task.id)) {
+      // Compare the original event, never the mutable checkpoint. A retry cannot reopen a task.
+      const created=db.prepare("SELECT snapshot_json FROM task_events WHERE task_id=? AND kind='created' ORDER BY sequence LIMIT 1").pluck().get(task.id);
+      const initial=typeof created==='string' ? JSON.parse(created) as TaskRecord : undefined;
+      if (!initial || initial.goal!==task.goal || canonicalJson(initial.checkpoint)!==canonicalJson(task.checkpoint))
+        throw new ProjectContextError('TASK_REQUEST_CONFLICT','Task start request ID already used with different content.');
+      return getTask(db,task.id);
+    }
     db.prepare(`
       INSERT INTO tasks (id, goal, status, checkpoint_json, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?)
