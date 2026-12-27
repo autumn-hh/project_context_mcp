@@ -172,11 +172,13 @@ describe("managed index readiness", () => {
       const query = 'freshduringbuild';
       await writeFile(path,query);
       const args = {projectId:id,query};
-      const [compact,full,search,find,model] = await Promise.all([
+      const [compact,full,search,find,model,code] = await Promise.all([
         call('project_context',{projectId:id,task:query,format:'compact',budgetTokens:500}),
         call('project_context',{projectId:id,task:query}),call('project_search',args),call('project_find_files',args),
         client.callTool({name:'project_search',arguments:{...args,view:'model'}}),
+        call('project_search',{...args,codeOnly:true}),
       ]);
+      expect(code).toMatchObject([{kind:'chunk',source:'README.md',content:query,startLine:1,status:'partial'}]);
       expect(model.structuredContent).toMatchObject({partial:true,warnings:[expect.any(String)],
         result:[{projectId:id,kind:'chunk',source:'README.md',startLine:1,status:'partial'}]});
       expect(JSON.stringify(model)).not.toContain(query);

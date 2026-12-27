@@ -202,6 +202,11 @@ describe("project graph recall", () => {
       const leafIndex = first.findIndex((hit) => hit.title.includes("#leaf"));
       expect(helperIndex).toBeGreaterThanOrEqual(0);
       expect(leafIndex).toBeGreaterThan(helperIndex);
+      const isolated = app.search(project.id, 'entryPoint', 12, true);
+      expect(isolated.filter(hit => hit.related).map(hit => hit.id)).toContain(first[helperIndex]!.id);
+      expect(isolated.filter(hit => hit.related)).toHaveLength(2);
+      expect(app.search(project.id, 'entryPoint', 4, true).filter(hit => hit.related)).toHaveLength(1);
+      expect(app.search(project.id, 'entryPoint', 3, true).some(hit => hit.related)).toBe(false);
       expect(first.filter((hit) => hit.kind === "symbol").length).toBeLessThanOrEqual(4);
       expect(first.length).toBeLessThanOrEqual(12);
     } finally {

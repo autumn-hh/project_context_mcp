@@ -11,6 +11,7 @@ import { openDatabase, type SqliteDatabase } from "../src/storage/database.js";
 import { migrateProject } from "../src/storage/schema.js";
 import type { ProjectRecord } from "../src/projects/project-service.js";
 import { restoreSchema10Ngrams } from "./helpers/schema.js";
+import { remember } from '../src/memory/memory-service.js';
 
 describe("integer n-gram storage", () => {
   let root: string;
@@ -47,6 +48,24 @@ describe("integer n-gram storage", () => {
     expect(isNgramIndexCurrent(db)).toBe(true);
     await indexProject(db, project);
     expect(matches()).toEqual(["chunk"]);
+  });
+
+  it('excludes active memory before limiting results on both sides of legacy conversion', async () => {
+    migrateProject(db);
+    const memory = remember(db,{type:'decision',title:'网关',content:'网关',sourceKind:'user',status:'active'});
+    restoreSchema10Ngrams(db);
+    const insert = db.prepare("INSERT INTO search_ngrams VALUES ('网关',?,?)");
+    insert.run('memory',memory.id);
+    insert.run('symbol','gateway');
+    db.pragma('user_version = 10');
+    migrateProject(db);
+    const verify = () => {
+      expect(matchingNgramItems(db,'网关',1)).toMatchObject([{kind:'memory'}]);
+      expect(matchingNgramItems(db,'网关',1,{codeOnly:true})).toMatchObject([{kind:'symbol',id:'gateway'}]);
+    };
+    verify();
+    await convertLegacyNgrams(db);
+    verify();
   });
 
   it("keeps schema 10 rows searchable after the upgrade and converts them on the next index", async () => {

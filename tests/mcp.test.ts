@@ -321,6 +321,7 @@ describe("Project Context MCP", () => {
       const search = (await client.listTools()).tools.find(t => t.name === 'project_search');
       expect(search?.inputSchema.properties).toMatchObject({codeOnly:{type:'boolean'},view:{enum:['full','model']}});
       await writeFile(join(projectRoot,'billing.ts'),'export function billingRoute() { return "privateBody"; }');
+      await writeFile(join(projectRoot,'guide.md'),'请核对网关运维记录。');
       const projectId = object(await call(client,'project_open',{root:projectRoot,mode:'fresh'})).id;
       const args = {projectId,query:'billingRoute'};
       const before = array(await call(client,'project_search',{...args,codeOnly:true}));
@@ -331,6 +332,11 @@ describe("Project Context MCP", () => {
       expect(await call(client,'project_search',args)).toContainEqual(expect.objectContaining({kind:'memory'}));
       expect(await call(client,'project_search',{...args,codeOnly:true,view:'full'})).toEqual(before);
       expect(await call(client,'project_search',{projectId,query:'privateDecisionXYZ',codeOnly:true})).toEqual([]);
+      const memoryOnly = await client.callTool({name:'project_search',arguments:{projectId,query:'privateDecisionXYZ',view:'model'}});
+      expect(memoryOnly.structuredContent?.result).toEqual([]);
+      expect(JSON.stringify(memoryOnly)).not.toContain('privateDecisionXYZ');
+      const fuzzy = await call(client,'project_search',{projectId,query:'网关运维',view:'model'});
+      expect(fuzzy).toEqual([{projectId,kind:'chunk',source:'guide.md',startLine:1,related:false,matchType:'approximate'}]);
       for (const flags of [{},{codeOnly:true},{codeOnly:false}]) {
         const reply = await client.callTool({name:'project_search',arguments:{...args,...flags,view:'model'}});
         expect(reply.structuredContent?.result).toEqual(before.map(row => ({
@@ -595,6 +601,9 @@ describe("Project Context MCP", () => {
       await client.connect(transport);
       const names = (await client.listTools()).tools.map(tool => tool.name);
       expect(names).toHaveLength(61);
+      expect(await call(client,'project_build_info',{})).toMatchObject({
+        version:client.getServerVersion()?.version,capabilities:{codeOnlySearch:true,modelView:true},
+      });
       expect(names).toEqual(expect.arrayContaining(["task_instruction_claim", "task_instruction_resolve", "project_watch_start",
         "project_watch_stop", "project_watch_list", "project_unarchive", "sync_push", "sync_pull", "task_instruction", "sync_transfer"]));
     } finally { await client.close(); }
