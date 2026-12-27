@@ -692,18 +692,22 @@ export function createMcpServer({ legacyTools = false, development = false, dail
   ), ...inboxHint(app, projectId, taskId) })));
 
   register('task_plan',{
-    description:'Register or reconcile a cross-project DAG. Repeat identical requestId and nodes to release ready tasks into backlog. One node per active project. after contains upstream project IDs.',
+    description:'Register or reconcile a cross-project DAG. Repeat identical input to release ready nodes. nativeExecution=true dispatches ready nodes to local Codex (4000 characters per goal). One node per active project. after contains upstream project IDs.',
     outputSchema,inputSchema:planShape,
   },input=>withApp(app=>reconcilePlan(app,input)));
 
   register("task_instruction", {
-    description: "Append with taskId, text and stable requestId. Claim with workerId. Resolve with taskId, instructionId, same workerId and result. Bound sessions handle their own delivery.",
+    description: "Dispatch text with a stable requestId to a new local Codex task. Use status with taskId for progress or append with taskId, text and requestId. Bound sessions handle delivery. Unbound workers claim and resolve with workerId.",
     outputSchema, inputSchema: {
-      action: z.enum(["append", "list", "claim", "resolve"]), projectId: z.string().min(1), ...claimTaskInstructionSchema.partial().shape,
+      action: z.enum(["dispatch", "status", "append", "list", "claim", "resolve"]), projectId: z.string().min(1), ...claimTaskInstructionSchema.partial().shape,
       text:dispatchTaskSchema.shape.text.optional(),requestId:dispatchTaskSchema.shape.requestId.optional(),
       result: resolveTaskInstructionSchema.shape.result.optional(),
     },
-  }, ({ action, projectId, ...input }) => withApp(app => action === 'list'
+  }, ({ action, projectId, ...input }) => withApp(app => action === 'dispatch'
+    ? app.dispatchTask(projectId, { ...dispatchTaskSchema.pick({text:true,requestId:true}).parse(input), localExecution:{mode:'new'} }, 'mcp:pipeline')
+    : action === 'status'
+    ? app.taskDetail(projectId,claimTaskInstructionSchema.pick({taskId:true}).required().parse(input).taskId)
+    : action === 'list'
     ? app.listTaskInstructions(projectId,claimTaskInstructionSchema.pick({taskId:true}).required().parse(input).taskId)
     : action === 'append'
     ? app.dispatchTask(projectId,dispatchTaskSchema.pick({taskId:true,text:true,requestId:true}).required().parse(input))

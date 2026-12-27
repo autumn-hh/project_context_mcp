@@ -106,6 +106,7 @@ node dist/cli.js task reopen <project-id> <task-id> --reason "补做必要的窗
 - **在 Workbench 跟进。** 已绑定本机会话后，在任务详情的「任务指令 → 执行环境」点「在 Workbench 中打开」，再点「进入会话」查看或回复原对话。流水线按项目目录匹配正在运行的 Workbench 网页版，默认连接本机 8787 端口。自定义端口时给流水线设置与网页版一致的 `CODE_TERMINAL_ADDR`；启用 Workbench 登录认证时也需指定相同的 `CODE_TERMINAL_STATE`，并使用已获授权的 Workbench 页面。
 
 - **CodeTerminal 会话链接。** 在 CodeTerminal Web 的项目历史中复制会话链接，选择「CodeTerminal · 会话链接」并粘贴。运行流水线服务的机器需要能读取该 CodeTerminal 的项目登记并连接同一用户的 Codex daemon。流水线核对项目、工作目录和线程，待指定会话在线空闲后执行。
+- **MCP 原生会话。** 工作台调用 `task_instruction`，传入 `action=dispatch`、项目 ID、稳定的请求 ID 和至多 4000 字符的指令。通过 `action=status` 获取任务、检查点、会话和指令，通过 `action=append` 向同一任务追加指令。MCP Web 服务须保持运行，后台执行器会扫描队列并在会话空闲时投递。Agent 用原任务 ID 写入验收阶段、结论、验收证据和实际验证记录。MCP 在成功回执、验收通过、验证通过且没有未处理指令时自动完成任务。联合执行使用 `task_plan` 的 `nativeExecution=true`，按相同请求 ID 和节点重复调用以释放已满足依赖的节点。
 - **手动项目队列。** 选择项目队列后，代理用 `task_instruction` 的 `action=claim` 和自己的固定 `workerId` 领取，用 `action=resolve` 带上同一身份、任务和指令 ID 以及实际结果。给存量任务追发时，代理应显式提供 `taskId`。没有代理领取时，指令一直保留在队列。
 - **确认处理结果。** 已投递的会话轮次带有唯一标识，网络断开后先依据该标识查找原轮次。成功会显示该轮次的最终回复，失败或中断会保留原因。指令处理完后，任务仍沿用原有验收和完成条件。取消流水线任务会阻止后续投递；已启动的 Codex 轮次可在原会话中中断。
 

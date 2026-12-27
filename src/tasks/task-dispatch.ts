@@ -103,14 +103,14 @@ export function findDispatchedTask(db: SqliteDatabase, input: z.input<typeof dis
   return db.transaction(() => dispatchReceipt(db, validated))();
 }
 
-export function dispatchTask(db: SqliteDatabase, input: z.input<typeof dispatchTaskSchema>) {
+export function dispatchTask(db: SqliteDatabase, input: z.input<typeof dispatchTaskSchema>, source: 'web:dispatch' | 'mcp:pipeline' = 'web:dispatch') {
   const validated = checkedDispatch(input);
   const { taskId, requestId, text, sessionUrl, localExecution } = validated;
   const kind = taskId === undefined ? "task" : "followup";
   return db.transaction(() => {
     const existing = dispatchReceipt(db, validated);
     if (existing) return existing;
-    const task = taskId === undefined ? startTask(db, text, { source: "web:dispatch", stage: "backlog" }) : getTask(db, taskId);
+    const task = taskId === undefined ? startTask(db, text, { source, stage: "backlog" }) : getTask(db, taskId);
     if (task.status !== "in_progress") throw new ProjectContextError("TASK_REOPEN_REQUIRED", "请先重新打开任务，再补充指令。");
     if (sessionUrl || localExecution) {
       const current = taskSessionUrl(db, task.id);

@@ -59,6 +59,7 @@ import {
   checkpointTask,
   cancelTask,
   completeTask,
+  completionIssues,
   reopenTask,
   listTasks,
   getTask,
@@ -128,6 +129,10 @@ type IndexReport = IndexResult & {
   git: Omit<GitSnapshot, "diff">;
   vcs: Omit<VersionControlSnapshot, "diff">;
 };
+
+function isPipelineTask(db: SqliteDatabase, taskId: string) {
+  return !!db.prepare("SELECT 1 FROM task_events WHERE task_id=? AND kind='created' AND source='mcp:pipeline'").get(taskId);
+}
 
 function coveredSince(db: SqliteDatabase, time: string, requireContent: boolean): boolean {
   // A later failed writer may have replaced only part of the index.
@@ -616,11 +621,11 @@ export class ProjectContextApp {
     return this.withDb(projectId, (db) => startTask(db, goal, {...options,requestScope:projectId}));
   }
 
-  dispatchTask(projectId: string, input: Parameters<typeof dispatchTask>[1]) {
+  dispatchTask(projectId: string, input: Parameters<typeof dispatchTask>[1], source?: Parameters<typeof dispatchTask>[2]) {
     if (this.projects.get(projectId).archivedAt) {
       throw new ProjectContextError("PROJECT_ARCHIVED", "请先恢复项目，再下发任务或补充指令。");
     }
-    return this.withDb(projectId, db => dispatchTask(db, input));
+    return this.withDb(projectId, db => dispatchTask(db, input, source));
   }
 
   findDispatchedTask(projectId: string, input: Parameters<typeof findDispatchedTask>[1]) {
@@ -684,7 +689,21 @@ export class ProjectContextApp {
   }
 
   sessionRunnerReserve(projectId: string, input: Parameters<typeof sessionRunnerReserve>[1]) {
-    return this.withDb(projectId, db => sessionRunnerReserve(db, input));
+    return this.withDb(projectId, db => db.transaction(() => {
+      const receipt = sessionRunnerReserve(db, input);
+      if (receipt.granted && isPipelineTask(db, receipt.taskId)) {
+        // Invalidate old evidence before turn/start. A delayed ACK must preserve new checkpoints.
+        const { checkpoint } = getTask(db, receipt.taskId);
+        checkpointTask(db, receipt.taskId, { stage: 'executing', verification: [],
+          acceptance: (checkpoint.acceptance ?? []).map(({ criterion }) => ({ criterion, status: 'pending' })),
+        }, { source: 'mcp:pipeline' });
+        receipt.text += '\n\n持久任务 projectId=' + projectId + ' taskId=' + receipt.taskId +
+          '。复用此任务，通过 task_checkpoint 记录实际进度。验收通过时提交 stage=acceptance、summary、changedFiles、' +
+          '带证据的 acceptance、实际 verification，清空 next 和 blockers。未通过时记录待办和阻塞。' +
+          'MCP 在本轮成功回写后核对验收并关闭任务，无需调用 task_complete 或领取指令。';
+      }
+      return receipt;
+    }).immediate());
   }
 
   sessionRunnerAck(projectId: string, input: Parameters<typeof sessionRunnerAck>[1]) {
@@ -692,7 +711,19 @@ export class ProjectContextApp {
   }
 
   sessionRunnerFinish(projectId: string, input: Parameters<typeof sessionRunnerFinish>[1]) {
-    return this.withDb(projectId, db => sessionRunnerFinish(db, input));
+    return this.withDb(projectId, db => db.transaction(() => {
+      const id = db.prepare("SELECT task_id FROM task_instructions WHERE id=? AND status='claimed'")
+        .pluck().get(input.instructionId) as string | undefined;
+      const receipt = sessionRunnerFinish(db, input);
+      if (id && receipt.state === 'completed' && isPipelineTask(db, id)) {
+        const { checkpoint } = getTask(db, id);
+        if (checkpoint.stage === 'acceptance' && checkpoint.verification.length && !completionIssues(checkpoint).length &&
+            !db.prepare("SELECT 1 FROM task_instructions WHERE task_id=? AND status IN ('pending','claimed')").get(id)) {
+          generateTaskCandidates(db, completeTask(db, id, undefined, { source: 'mcp:pipeline' }));
+        }
+      }
+      return receipt;
+    }).immediate());
   }
 
   checkpoint(projectId: string, taskId: string, checkpoint: TaskCheckpointPatch, options: Parameters<typeof checkpointTask>[3] = {}): TaskRecord {

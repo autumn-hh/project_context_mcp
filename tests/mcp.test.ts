@@ -575,6 +575,71 @@ describe("Project Context MCP", () => {
     }
   });
 
+  it("routes native execution through dedicated sessions and releases only accepted dependencies", async () => {
+    const server = createMcpServer();
+    const client = new Client({ name: 'native', version: '1' });
+    const [frontend, backend] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(backend), client.connect(frontend)]);
+    const app = await ProjectContextApp.create();
+    try {
+      const { id: projectId } = await app.openProject(projectRoot);
+      const invoke = async (args: Record<string, unknown>) => object(await call(client, 'task_instruction', {projectId, ...args}));
+      const dispatch = {action:'dispatch', requestId:'native-first', text:'update code'};
+      const first = await invoke(dispatch);
+      expect(await invoke(dispatch)).toEqual(first);
+      const taskId = first.taskId as string;
+      expect(await invoke({action:'status', taskId})).toMatchObject({ id:taskId, localExecution:{mode:'new'}, instructions:[{status:'pending'}] });
+      const thread = '664690b3-e670-4b41-838d-d9d66e8512db';
+      const bind = (id:string, sessionId:string) => {
+        expect(app.localSessionProvisionReserve(projectId,id,'lease')).toBe(true);
+        expect(app.localSessionProvisionBind(projectId,id,'lease',sessionId)).toBe(true);
+      };
+      const start = (id:string, sessionId:string, deliveryId:string) => {
+        const target = {projectId:'local-codex',sessionId,deliveryId,instructionId:app.taskDetail(projectId,id).instructions[0]!.id};
+        expect(app.sessionRunnerReserve(projectId,target)).toMatchObject({granted:true,text:expect.stringContaining(id)});
+        app.sessionRunnerAck(projectId,{...target,turnId:deliveryId,outcome:'started'});
+        return {...target,turnId:deliveryId,result:'finished',outcome:'completed' as const};
+      };
+      const pass = (id:string) => app.checkpoint(projectId,id,{stage:'acceptance',summary:'verified',
+        acceptance:[{criterion:'passes',status:'passed',evidence:'test run'}],verification:[{command:'test',status:'passed'}]});
+      bind(taskId,thread);
+      const initial = start(taskId,thread,'first');
+      pass(taskId);
+      await invoke({action:'append',taskId,requestId:'next',text:'extra work'});
+      app.sessionRunnerFinish(projectId,initial);
+      expect(app.task(projectId,taskId).status).toBe('in_progress');
+      const next = start(taskId,thread,'second');
+      app.sessionRunnerFinish(projectId,next);
+      expect(app.task(projectId,taskId).status).toBe('in_progress');
+      const other = join(tempRoot,'other');
+      await mkdir(other);
+      const downstream = (await app.openProject(other)).id;
+      const graph = async () => array(object(await call(client,'task_plan',{requestId:'native-graph',nativeExecution:true,
+        nodes:[{projectId,goal:'build',after:[]},{projectId:downstream,goal:'consume',after:[projectId]}]})).items).map(object);
+      const nodes = await graph();
+      expect(await graph()).toEqual(nodes);
+      const upstream = nodes[0]!.taskId as string;
+      expect(app.taskDetail(projectId,upstream).instructions).toHaveLength(1);
+      expect(app.localSessionProvisionList(downstream)).toEqual([]);
+      const session = 'ee829df5-652b-4280-944f-ccdff32d1c13';
+      bind(upstream,session);
+      const failed = start(upstream,session,'failed');
+      pass(upstream);
+      app.sessionRunnerFinish(projectId,{...failed,outcome:'failed'});
+      expect((await graph())[1]).toMatchObject({blockedBy:[projectId]});
+      await invoke({action:'append',taskId:upstream,requestId:'retry',text:'try again'});
+      const finish = start(upstream,session,'last');
+      pass(upstream);
+      app.sessionRunnerFinish(projectId,finish);
+      expect(await graph()).toMatchObject([{status:'completed'},{blockedBy:[]}]);
+      expect(app.localSessionProvisionList(downstream)).toEqual([nodes[1]!.taskId]);
+    } finally {
+      app.close();
+      await client.close();
+      await server.close();
+    }
+  });
+
   it("routes the compact instruction calls and validates action-specific arguments", async () => {
     const server = createMcpServer();
     const client = new Client({ name: "compact", version: "1" });
