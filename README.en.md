@@ -1,6 +1,6 @@
 # Project Context MCP
 
-[v0.14.0 release notes](CHANGELOG.md)
+[v0.15.0 release notes](CHANGELOG.md)
 
 Optional [team knowledge infrastructure](docs/team-service.md) keeps shared memories, plans and project rules in one server database. Developers connect to the same team MCP while keeping source code, indexes and personal preferences locally. Configure separate local and remote MCP connections in your IDE; changing the web workbench connection does not reconfigure the IDE. Shared knowledge is immediately visible without S3 push/pull.
 
@@ -466,7 +466,9 @@ Update the calls in your client configuration and reconnect the stdio server to 
 | `project_unarchive` | `project_archive` with `archived: false` |
 | `sync_push`, `sync_pull` | `sync_transfer` with `direction: "push"` or `"pull"` |
 
-## MCP Tools (52, local stdio)
+## MCP Tools (53, local stdio)
+
+Use `project_build_info` for the running version and capabilities. In `project_search`, `codeOnly: true` excludes memories and `view: "model"` returns source locations only.
 
 Use `--development-tools` for an optional 23-tool development profile. See the [tool guide in Chinese](docs/mcp-tool-guide.md) for workflows and profile differences.
 

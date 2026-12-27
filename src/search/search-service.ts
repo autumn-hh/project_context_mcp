@@ -14,10 +14,13 @@ export interface SearchHit {
   score: number;
   status: string | null;
   recall?: { matchedTerms: string[]; channels: string[] };
+  related?: boolean;
+  matchType?: 'approximate';
 }
 
 export interface SearchOptions {
   excludeTaskSummaries?: boolean;
+  codeOnly?: boolean;
 }
 
 interface ScoredHit {
@@ -58,7 +61,7 @@ export function searchProject(
   `).all(ftsQuery, perKind) as Array<{
     id: string; source_path: string; content: string; start_line: number; rank: number;
   }>;
-  const memories = db.prepare(`
+  const memories = options.codeOnly ? [] : db.prepare(`
     SELECT m.id, m.title, m.content, m.source_ref, m.status, bm25(memories_fts, 0, 2, 1, 0.5) AS rank
     FROM memories_fts
     JOIN memories m ON m.id = memories_fts.memory_id
@@ -99,7 +102,7 @@ export function searchProject(
     .map((item) => ngramHit(db, item.kind, item.id, item.coverage, query))
     .filter((hit): hit is SearchHit => hit !== null);
   const symbolExact = exact.filter((hit) => isExactSymbolMatch(hit, query));
-  const knowledge = recallMemories(db, query, { limit: Math.min(64, perKind), includeTaskSummaries: !options.excludeTaskSummaries })
+  const knowledge = options.codeOnly ? [] : recallMemories(db, query, { limit: Math.min(64, perKind), includeTaskSummaries: !options.excludeTaskSummaries })
     .map(({memory, score, matchedTerms, channels}): SearchHit => ({ kind:'memory', id:memory.id, title:memory.title,
       content:memory.content, source:memory.sourceRef, startLine:null, status:memory.status, score, recall:{matchedTerms,channels} }));
   const knowledgeById = new Map(knowledge.map(hit => [hit.id, hit]));
@@ -122,9 +125,11 @@ export function searchProject(
   const relatedLimit = Math.min(MAX_RELATED_RESULTS, Math.floor(limit / 4));
   const selectedRelated = related.slice(0, relatedLimit);
   const directLimit = Math.max(0, limit - selectedRelated.length);
+  const exactIds = options.codeOnly ? new Set(exact.map(hit => hit.id)) : undefined;
   return [
-    ...direct.slice(0, directLimit).map(({ hit }) => hit),
-    ...selectedRelated.map(({ hit, score }) => ({ ...hit, score })),
+    ...direct.slice(0, directLimit).map(({ hit }) => exactIds && !exactIds.has(hit.id)
+      ? { ...hit, matchType: 'approximate' as const } : hit),
+    ...selectedRelated.map(({ hit, score }) => ({ ...hit, score, ...(options.codeOnly && { related: true }) })),
   ];
 }
 

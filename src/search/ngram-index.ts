@@ -128,7 +128,7 @@ export function matchingNgramItems(
   db: SqliteDatabase,
   query: string,
   limit: number,
-  options: { excludeTaskSummaries?: boolean } = {},
+  options: { excludeTaskSummaries?: boolean; codeOnly?: boolean } = {},
 ): Array<{ kind: SearchItemKind; id: string; matches: number; coverage: number }> {
   const terms = [...ngrams(query)];
   if (terms.length === 0) return [];
@@ -143,7 +143,7 @@ export function matchingNgramItems(
     SELECT ${kind} AS kind, ${id} AS id, COUNT(*) AS matches
     FROM ${source}
     WHERE ${term} IN (${placeholders})
-      AND (
+      AND ${options.codeOnly ? `${kind} IN ('chunk', 'symbol')` : `(
         ${kind} <> 'memory'
         OR EXISTS (
           SELECT 1 FROM memories
@@ -151,7 +151,7 @@ export function matchingNgramItems(
             AND memories.status = 'active'
             ${options.excludeTaskSummaries ? "AND memories.type <> 'task-summary'" : ""}
         )
-      )
+      )`}
     GROUP BY ${group}
     HAVING COUNT(*) >= ?
     ORDER BY matches DESC, ${kind} ASC, ${id} ASC

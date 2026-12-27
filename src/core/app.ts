@@ -530,9 +530,9 @@ export class ProjectContextApp {
     return this.withDb(projectId, db => findFiles(db, query, limit, readSearchRankingSync(project.rootPath), semantic));
   }
 
-  search(projectId: string, query: string, limit = 20): SearchHit[] {
+  search(projectId: string, query: string, limit = 20, codeOnly = false): SearchHit[] {
     const project = this.projects.get(projectId);
-    return this.withDb(projectId, (db) => searchProject(db, query, limit, readSearchRankingSync(project.rootPath)));
+    return this.withDb(projectId, (db) => searchProject(db, query, limit, readSearchRankingSync(project.rootPath), { codeOnly }));
   }
 
   remember(projectId: string, input: {

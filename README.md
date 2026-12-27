@@ -4,7 +4,7 @@
   <img src="docs/assets/readme-banner-cn.jpg" alt="Project Context MCP — 本地项目记忆，让编程助手跨会话接着干" width="100%">
 </p>
 
-**中文** | [English](README.en.md) | [v0.14.0 更新记录](CHANGELOG.md)
+**中文** | [English](README.en.md) | [v0.15.0 更新记录](CHANGELOG.md)
 
 给编程助手用的本地「项目记忆」。
 
@@ -523,7 +523,9 @@ project_context
 | `project_unarchive` | `project_archive`，传 `archived: false` |
 | `sync_push`、`sync_pull` | `sync_transfer`，传 `direction: "push"` 或 `"pull"` |
 
-## MCP 工具（52 个，本地 stdio）
+## MCP 工具（53 个，本地 stdio）
+
+用 `project_build_info` 查看运行版本和集成能力。`project_search` 支持 `codeOnly: true` 排除记忆，使用 `view: "model"` 只返回文件定位信息。
 
 [工具选择指南](docs/mcp-tool-guide.md)覆盖默认、日常、开发、兼容及团队工具。给本地服务启动命令追加 `--daily-tools` 保留日常检索、记忆和任务管理所需的 16 项工具，或用 `--development-tools` 保留 23 项开发工具。省略参数保持默认清单。
 

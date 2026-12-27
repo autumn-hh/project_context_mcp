@@ -307,6 +307,40 @@ describe("Project Context MCP", () => {
     }
   });
 
+  it('isolates code before ranking and returns only locations to a model', async () => {
+    const server = createMcpServer();
+    const client = new Client({name:'workbench',version:'1'});
+    const [a,b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a),client.connect(b)]);
+    try {
+      expect(await call(client,'project_build_info',{})).toMatchObject({
+        name:'project-context-mcp', version:client.getServerVersion()?.version,
+        capabilities:{codeOnlySearch:true,modelView:true,verifyContent:true,expectedRevision:true,
+          memoryLookup:true,idempotentMemoryWrite:true},
+      });
+      const search = (await client.listTools()).tools.find(t => t.name === 'project_search');
+      expect(search?.inputSchema.properties).toMatchObject({codeOnly:{type:'boolean'},view:{enum:['full','model']}});
+      await writeFile(join(projectRoot,'billing.ts'),'export function billingRoute() { return "privateBody"; }');
+      const projectId = object(await call(client,'project_open',{root:projectRoot,mode:'fresh'})).id;
+      const args = {projectId,query:'billingRoute'};
+      const before = array(await call(client,'project_search',{...args,codeOnly:true}));
+      expect(before).toContainEqual(expect.objectContaining({kind:'chunk',content:expect.stringContaining('privateBody')}));
+      expect(before).toContainEqual(expect.objectContaining({kind:'symbol'}));
+      await call(client,'memory_remember',{projectId,type:'decision',title:'billingRoute',
+        content:'billingRoute privateDecisionXYZ',sourceKind:'user',status:'active'});
+      expect(await call(client,'project_search',args)).toContainEqual(expect.objectContaining({kind:'memory'}));
+      expect(await call(client,'project_search',{...args,codeOnly:true,view:'full'})).toEqual(before);
+      expect(await call(client,'project_search',{projectId,query:'privateDecisionXYZ',codeOnly:true})).toEqual([]);
+      for (const flags of [{},{codeOnly:true},{codeOnly:false}]) {
+        const reply = await client.callTool({name:'project_search',arguments:{...args,...flags,view:'model'}});
+        expect(reply.structuredContent?.result).toEqual(before.map(row => ({
+          projectId,kind:object(row).kind,source:'billing.ts',startLine:1,related:false,
+        })));
+        expect(JSON.stringify(reply)).not.toMatch(/privateBody|privateDecisionXYZ|billingRoute/);
+      }
+    } finally { await client.close(); await server.close(); }
+  });
+
   it("executes all tools and exposes structured outputs, resources, and prompts", async () => {
     const server = createMcpServer();
     const client = new Client({ name: "test-client", version: "1.0.0" });
@@ -314,7 +348,7 @@ describe("Project Context MCP", () => {
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     try {
       const tools = await client.listTools();
-      expect(tools.tools).toHaveLength(52);
+      expect(tools.tools).toHaveLength(53);
       for (const path of ['README.md', 'README.en.md', 'docs/project-introduction.md']) {
         const readme = await readFile(path, 'utf8');
         const heading = /^## MCP (?:工具|Tools).*$/m.exec(readme);
@@ -521,7 +555,7 @@ describe("Project Context MCP", () => {
     const client = new Client({ name: "stdio-test", version: "1.0.0" });
     try {
       await client.connect(transport);
-      expect((await client.listTools()).tools).toHaveLength(52);
+      expect((await client.listTools()).tools).toHaveLength(53);
       const status = await client.callTool({ name: "storage_status", arguments: {} });
       expect(status.structuredContent).toMatchObject({ result: { configured: true } });
     } finally {
@@ -560,7 +594,7 @@ describe("Project Context MCP", () => {
     try {
       await client.connect(transport);
       const names = (await client.listTools()).tools.map(tool => tool.name);
-      expect(names).toHaveLength(60);
+      expect(names).toHaveLength(61);
       expect(names).toEqual(expect.arrayContaining(["task_instruction_claim", "task_instruction_resolve", "project_watch_start",
         "project_watch_stop", "project_watch_list", "project_unarchive", "sync_push", "sync_pull", "task_instruction", "sync_transfer"]));
     } finally { await client.close(); }

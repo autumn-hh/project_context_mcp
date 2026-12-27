@@ -28,6 +28,20 @@ beforeEach(() => {
   }
 });
 afterEach(()=>db.close());
+it('searches code without preparing memory queries, including fuzzy lookup',()=>{
+  const statements:string[]=[];
+  const guarded=new Proxy(db,{
+    get(target,key){
+      if(key==='prepare') return (sql:string)=>{ statements.push(sql); return target.prepare(sql); };
+      return Reflect.get(target,key,target);
+    },
+  });
+  const hits=searchProject(guarded,'模型测试',5,undefined,{codeOnly:true});
+  expect(hits).toHaveLength(5);
+  expect(hits.every(hit=>hit.kind==='chunk')).toBe(true);
+  expect(statements.join(' ')).toMatch(/search_terms/);
+  expect(statements.join(' ')).not.toMatch(/memories|memory_|task_events/i);
+});
 it('ranks technical title matches before truncating newer identifier distractors',()=>{
   const old=remember(db,{type:'lesson',title:'软件甲内核400通过NO_PROXY最终修复',content:'通过NO_PROXY追加更新域名，完整下载启动验证成功。',sourceKind:'tool',sourceRef:'task:older'});
   db.prepare('UPDATE memories SET updated_at=? WHERE id=?').run('2000-01-01',old.id);

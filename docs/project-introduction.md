@@ -62,12 +62,13 @@ Codex / Claude Code / Cursor 等 MCP 客户端
 
 ## MCP 工具链
 
-项目当前提供 52 个本地 stdio MCP 工具。以下清单覆盖项目管理、记忆、同步和任务工作流。记忆图谱与实体审核见 [使用说明](memory-graph.md)，团队 HTTP 工具按角色提供，见 [团队服务](team-service.md)。
+项目当前提供 53 个本地 stdio MCP 工具。以下清单覆盖项目管理、记忆、同步和任务工作流。记忆图谱与实体审核见 [使用说明](memory-graph.md)，团队 HTTP 工具按角色提供，见 [团队服务](team-service.md)。
 
 ### 存储与项目管理
 
 | 工具 | 作用 |
 | --- | --- |
+| `project_build_info` | 查看当前服务版本与集成能力 |
 | `storage_status` | 检查持久化存储是否已配置 |
 | `project_open` | 注册或重新打开项目，并返回项目 ID |
 | `project_list` | 列出项目，可选择包含已归档项目 |

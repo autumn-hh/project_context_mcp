@@ -143,6 +143,16 @@ export function createMcpServer({ legacyTools = false, development = false, dail
     return lspDefinition(app,projectId,path,line,character);
   }));
 
+  register('project_build_info', {
+    description: 'Report the running package version and supported integration capabilities without opening a project.',
+    inputSchema: {}, outputSchema,
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async () => response({
+    name: 'project-context-mcp', version: PACKAGE_VERSION,
+    capabilities: { codeOnlySearch: true, modelView: true, verifyContent: true, expectedRevision: true,
+      memoryLookup: true, idempotentMemoryWrite: true },
+  }));
+
   register("storage_status", {
     description: "Check whether persistent Project Context storage has been configured.",
     outputSchema,
@@ -389,23 +399,30 @@ export function createMcpServer({ legacyTools = false, development = false, dail
   }));
 
   register("project_search", {
-    description: "Find excerpts, symbols and active memories by keyword. Multiple hits per file are possible. Use project_context for task-scoped memory selection.",
+    description: "Find excerpts, symbols and active memories. codeOnly excludes memory retrieval. view=model implies codeOnly and returns source locations without text.",
     outputSchema,
     inputSchema: {
+      codeOnly: z.boolean().optional(),
+      view: z.enum(['full', 'model']).optional(),
       taskId: retrievalTask,
       projectId: z.string().min(1),
       query: z.string().min(1),
       limit: z.number().int().min(1).max(100).default(20),
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, ({ projectId, query, limit }) => withApp(async (app) => {
-    if (await retrievalReady(app,projectId) === undefined) {
-      const hits = await partialHits(app,projectId,query,limit);
-      return new PartialSearch(hits);
-    }
-    const hits = app.search(projectId, query, limit);
+  }, ({ projectId, query, limit, codeOnly, view }) => withApp(async (app) => {
+    const partial = await retrievalReady(app,projectId) === undefined;
+    const hits = partial ? await partialHits(app,projectId,query,limit)
+      : app.search(projectId, query, limit, codeOnly || view === 'model');
     markStage('search');
-    return hits;
+    const result = view === 'model' ? hits.flatMap(hit => {
+      if ((hit.kind !== 'chunk' && hit.kind !== 'symbol') || !hit.source || !hit.startLine) return [];
+      return [{ projectId, kind: hit.kind, source: hit.source, startLine: hit.startLine,
+        related: 'related' in hit && hit.related === true,
+        ...('matchType' in hit && hit.matchType === 'approximate' && { matchType: 'approximate' }),
+        ...(partial && { status: 'partial' }) }];
+    }) : hits;
+    return partial ? new PartialSearch(result) : result;
   }));
 
   register("project_context", {
@@ -928,7 +945,7 @@ function inboxHint(app: ProjectContextApp, projectId: string, taskId?: string) {
 
 // Preserve the search array contract, even when the live scan has no hits.
 class PartialSearch {
-  constructor(readonly hits: Awaited<ReturnType<typeof partialHits>>) {}
+  constructor(readonly hits: readonly unknown[]) {}
 }
 
 async function withApp(callback: (app: ProjectContextApp) => unknown | Promise<unknown>) {
