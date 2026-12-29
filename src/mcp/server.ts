@@ -7,12 +7,14 @@ import { sessionWindow } from '../context/session-window.js';
 import { WindowWatch, readRecovery } from '../context/window-watch.js';
 import { compactContext, intents } from '../context/compact-context.js';
 import { FileReuse } from '../context/file-reuse.js';
+import { summarizeVerification } from '../tasks/task-verification.js';
 import { withTaskActivity } from '../tasks/task-activity.js';
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import * as z from "zod/v4";
 import { pathToFileURL } from "node:url";
 import { ProjectContextApp, stopAllProjectWatches } from "../core/app.js";
+import { executorHealth, signalExecutor } from '../runtime/health.js';
 import { loadGlobalConfig } from "../config/paths.js";
 import { ProjectContextError, errorMessage } from "../shared/errors.js";
 import { memoryStatusSchema, memoryTypeSchema } from "../memory/memory-service.js";
@@ -27,7 +29,8 @@ import { withBriefProtection } from "../indexing/content-protection.js";
 import { taskQuerySchema } from "../tasks/task-query.js";
 import {discoverProjects,discoverSchema} from '../projects/project-discover.js';
 import { claimTaskInstructionSchema, resolveTaskInstructionSchema, dispatchTaskSchema } from "../tasks/task-dispatch.js";
-import {planShape,reconcilePlan} from '../tasks/task-plan.js';
+import {planShape,reconcilePlan,readPlan} from '../tasks/task-plan.js';
+import { deliveriesSchema, expectedDeliveriesSchema } from '../tasks/delivery-evidence.js';
 import { taskWorkflowShape } from '../tasks/task-workflow.js';
 import { SYNC_TABLES } from "../storage/sync/event-store.js";
 import { searchWithEmbeddings, semanticCodeHits } from "../search/embeddings.js";
@@ -42,6 +45,8 @@ const checkpointSchema = {
   completed: z.array(z.string()).optional(),
   next: z.array(z.string()).optional(),
   changedFiles: z.array(z.string()).optional(),
+  expectedDeliveries: expectedDeliveriesSchema.optional().describe('Register native delivery requirements before work. Only add requirements during a turn.'),
+  deliveries: deliveriesSchema.optional().describe('Native deliveries. Use project-relative paths and full Git HEAD. Attach launchCommand or push when required, with passing verification records.'),
   verification: z.array(z.object({
     command: z.string(),
     status: z.string(),
@@ -99,6 +104,11 @@ export function createMcpServer({ legacyTools = false, development = false, dail
         writesInProgress++;
         try {
           const response = await Reflect.apply(handler, undefined, args);
+          if(name==='task_instruction'&&!response.isError&&isRecord(input)&&typeof input.projectId==='string'&&
+              ['route','dispatch','append','resume','cancel','pause'].includes(String(input.action))){
+            const id=input.projectId;
+            await loadGlobalConfig().then(c=>signalExecutor(c.storageRoot,id)).catch(()=>{});
+          }
           if (server.server.getClientVersion()?.name === 'codex-mcp-client' &&
               /^task_(start|checkpoint|reopen|complete|cancel)$/.test(name) && !response.isError &&
               isRecord(args[0]) && typeof args[0].projectId === 'string') {
@@ -151,6 +161,7 @@ export function createMcpServer({ legacyTools = false, development = false, dail
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, async () => response({
     name: 'project-context-mcp', version: PACKAGE_VERSION,
+    executor: await loadGlobalConfig().then(c=>executorHealth(c.storageRoot),()=>({state:'unconfigured'})),
     capabilities: { codeOnlySearch: true, modelView: true, verifyContent: true, expectedRevision: true,
       memoryLookup: true, idempotentMemoryWrite: true },
   }));
@@ -689,28 +700,37 @@ export function createMcpServer({ legacyTools = false, development = false, dail
     taskId,
     { ...checkpoint, ...(verification !== undefined ? {verification:verification.map(item => ({command:item.command,status:item.status,...(item.summary !== undefined ? {summary:item.summary} : {})}))} : {}) },
     { source: "mcp", ...(expectedRevision!==undefined?{expectedRevision}:{}), ...(requestId ? { requestId } : {}) },
-  ), ...inboxHint(app, projectId, taskId) })));
+  ), ...inboxHint(app, projectId, taskId),
+    ...(verification && summarizeVerification(verification.map(({command,status})=>({command,status}))).unresolved && app.taskDetail(projectId,taskId).progress && {
+      verificationAdvice:'请在本轮核对同环境基线。新增失败修复后重跑同一命令，最多两轮。无法确认的失败保留待核实及证据，勿重复派发。',
+    }),
+  })));
 
   register('task_plan',{
-    description:'Register or reconcile a cross-project DAG. Repeat identical input to release ready nodes. nativeExecution=true dispatches ready nodes to local Codex (4000 characters per goal). One node per active project. after contains upstream project IDs.',
-    outputSchema,inputSchema:planShape,
-  },input=>withApp(app=>reconcilePlan(app,input)));
+    description:'Register or reconcile a cross-project DAG. Use action=status for read-only progress. Native plans advance in the local executor. nativeExecution=true dispatches ready nodes to local Codex (4000 characters per goal). One node per active project. after contains upstream project IDs.',
+    outputSchema,inputSchema:{...planShape,action:z.enum(["register","status"]).optional()},
+  },({action,...input})=>withApp(app=>action==="status"?readPlan(app,input,!!input.nativeExecution):reconcilePlan(app,input)));
 
   register("task_instruction", {
-    description: "Dispatch text with a stable requestId to a new local Codex task. Use status with taskId for progress or append with taskId, text and requestId. Bound sessions handle delivery. Unbound workers claim and resolve with workerId.",
+    description: "Use route with optional taskId for atomic append or linked follow-up. Use pause, resume or cancel with taskId and stable requestId for native tasks. Dispatch text with a stable requestId to a new local Codex task. Use status with taskId for progress or append with taskId, text and requestId. Bound sessions handle delivery. Unbound workers claim and resolve with workerId.",
     outputSchema, inputSchema: {
-      action: z.enum(["dispatch", "status", "append", "list", "claim", "resolve"]), projectId: z.string().min(1), ...claimTaskInstructionSchema.partial().shape,
+      action: z.enum(["route", "pause", "resume", "cancel", "dispatch", "status", "append", "list", "claim", "resolve"]), projectId: z.string().min(1), ...claimTaskInstructionSchema.partial().shape,
       text:dispatchTaskSchema.shape.text.optional(),requestId:dispatchTaskSchema.shape.requestId.optional(),
+      expectedRevision: dispatchTaskSchema.shape.expectedRevision.describe("For append, reject changes since this task revision."),
       result: resolveTaskInstructionSchema.shape.result.optional(),
     },
-  }, ({ action, projectId, ...input }) => withApp(app => action === 'dispatch'
+  }, ({ action, projectId, ...input }) => withApp(app => action === 'route'
+    ? app.routePipeline(projectId,dispatchTaskSchema.pick({taskId:true,text:true,requestId:true}).parse(input))
+    : action === 'pause' || action === 'resume' || action === 'cancel'
+    ? app.controlPipeline(projectId,dispatchTaskSchema.shape.taskId.unwrap().parse(input.taskId),action,dispatchTaskSchema.shape.requestId.parse(input.requestId))
+    : action === 'dispatch'
     ? app.dispatchTask(projectId, { ...dispatchTaskSchema.pick({text:true,requestId:true}).parse(input), localExecution:{mode:'new'} }, 'mcp:pipeline')
     : action === 'status'
     ? app.taskDetail(projectId,claimTaskInstructionSchema.pick({taskId:true}).required().parse(input).taskId)
     : action === 'list'
     ? app.listTaskInstructions(projectId,claimTaskInstructionSchema.pick({taskId:true}).required().parse(input).taskId)
     : action === 'append'
-    ? app.dispatchTask(projectId,dispatchTaskSchema.pick({taskId:true,text:true,requestId:true}).required().parse(input))
+    ? app.dispatchTask(projectId,dispatchTaskSchema.pick({taskId:true,text:true,requestId:true,expectedRevision:true}).required({taskId:true}).parse(input))
     : action === "claim"
     ? app.claimTaskInstruction(projectId, claimTaskInstructionSchema.parse(input))
     : app.resolveTaskInstruction(projectId, resolveTaskInstructionSchema.parse(input))));
@@ -743,7 +763,7 @@ export function createMcpServer({ legacyTools = false, development = false, dail
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, (input) => withApp((app) => {
     const page = app.queryTasks(input);
-    return { ...page, items: withTaskActivity(app, page.items) };
+    return { ...page, executor:executorHealth(app.storageRoot), items: withTaskActivity(app, page.items) };
   }));
 
   register("task_history", {
@@ -760,11 +780,13 @@ export function createMcpServer({ legacyTools = false, development = false, dail
   register("task_complete", {
     description: "Flush pending index changes, then complete only with a final conclusion, no next actions/blockers, passed acceptance criteria with evidence and passing latest results for each verification command. Supply expectedRevision to reject stale writes; otherwise keep the task unfinished.",
     outputSchema,
-    inputSchema: { projectId: z.string().min(1), taskId: z.string().min(1), expectedRevision:z.number().int().min(0).optional() },
+    inputSchema: { projectId: z.string().min(1), taskId: z.string().min(1), expectedRevision:z.number().int().min(0).optional(),
+      confirmReview:z.boolean().optional().describe('Only on explicit user acceptance of the latest native handoff. Requires expectedRevision from task_instruction status. All other completion checks still apply.') },
     annotations: { idempotentHint: true },
-  }, ({ projectId, taskId, expectedRevision }) => withApp(async (app) => {
+  }, ({ projectId, taskId, expectedRevision, confirmReview }) => withApp(async (app) => {
     try { await app.watchFlush(projectId); } finally { markStage('flush'); }
-    try { return await app.completeTask(projectId, taskId, undefined, { source: "mcp", ...(expectedRevision !== undefined ? {expectedRevision} : {}) }); }
+    try { return await app.completeTask(projectId, taskId, undefined, { source: confirmReview ? 'mcp:review' : 'mcp',
+      ...(confirmReview && {confirmReview}), ...(expectedRevision !== undefined ? {expectedRevision} : {}) }); }
     finally { markStage('finish'); }
   }));
 

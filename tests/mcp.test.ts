@@ -575,6 +575,61 @@ describe("Project Context MCP", () => {
     }
   });
 
+  it('atomically confirms only the reviewed native revision and preserves completion gates', async () => {
+    const server = createMcpServer();
+    const client = new Client({name:'review',version:'1'});
+    const [frontend,backend] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(backend),client.connect(frontend)]);
+    const app = await ProjectContextApp.create();
+    try {
+      const {id:projectId} = await app.openProject(projectRoot);
+      const {taskId} = object(await call(client,'task_instruction',{projectId,action:'dispatch',requestId:'review',text:'test and wait for review'})) as {taskId:string};
+      const sessionId='664690b3-e670-4b41-838d-d9d66e8512db';
+      expect(app.localSessionProvisionReserve(projectId,taskId,'lease')).toBe(true);
+      expect(app.localSessionProvisionBind(projectId,taskId,'lease',sessionId)).toBe(true);
+      const target={projectId:'local-codex',sessionId,deliveryId:'review',instructionId:app.taskDetail(projectId,taskId).instructions[0]!.id};
+      expect(app.sessionRunnerReserve(projectId,target).granted).toBe(true);
+      app.sessionRunnerAck(projectId,{...target,turnId:'review',outcome:'started'});
+      const args={projectId,taskId,confirmReview:true};
+      const acceptance=[{criterion:'tested',status:'passed',evidence:'test run'}, {criterion:'等待用户验收',status:'pending'}];
+      await call(client,'task_checkpoint',{projectId,taskId,stage:'acceptance',summary:'ready',acceptance,
+        verification:[{command:'test',status:'passed'}],expectedDeliveries:[{kind:'artifact',path:'review.txt'}],deliveries:[{kind:'artifact',path:'review.txt'}]});
+      const prior=app.taskDetail(projectId,taskId).revision;
+      app.sessionRunnerFinish(projectId,{...target,outcome:'completed',turnId:'review',result:'ready'});
+      const status=object(await call(client,'task_instruction',{projectId,taskId,action:'status'}));
+      expect(status.awaitingUser).toBe(true);
+      const expectedRevision=status.revision;
+      const confirm={...args,expectedRevision};
+      for(const input of [args,{...args,expectedRevision:prior},confirm]) {
+        expect((await client.callTool({name:'task_complete',arguments:input})).isError).toBe(true);
+        expect(app.taskDetail(projectId,taskId)).toMatchObject({status:'in_progress',revision:expectedRevision,checkpoint:{acceptance}});
+      }
+      await writeFile(join(projectRoot,'review.txt'),'review');
+      expect((await client.callTool({name:'task_complete',arguments:{projectId,taskId,expectedRevision}})).isError).toBe(true);
+      const done=await call(client,'task_complete',confirm);
+      expect(done).toMatchObject({status:'completed',checkpoint:{acceptance:[acceptance[0],{criterion:'等待用户验收',status:'passed',evidence:expect.stringContaining(String(expectedRevision))}]}});
+      expect(await call(client,'task_complete',confirm)).toEqual(done);
+      expect(app.taskHistory(projectId,taskId).items.slice(0,2)).toMatchObject([{source:'mcp:review',kind:'completed'},{sequence:expectedRevision}]);
+      const latest=()=>app.taskDetail(projectId,taskId).revision;
+      app.reopenTask(projectId,taskId,'等待用户验收',{requestId:'recheck',expectedRevision:latest()});
+      app.checkpoint(projectId,taskId,{next:[],acceptance:[{criterion:'等待用户验收',status:'pending'}]});
+      expect(app.taskDetail(projectId,taskId).awaitingUser).toBeUndefined();
+      expect(()=>app.completeTask(projectId,taskId,undefined,{confirmReview:true,expectedRevision:latest()})).toThrow('本轮已交接');
+      await call(client,'task_instruction',{projectId,taskId,action:'append',requestId:'revision',text:'review the revision'});
+      const retry={...target,deliveryId:'revision',instructionId:app.taskDetail(projectId,taskId).instructions[0]!.id};
+      expect(app.sessionRunnerReserve(projectId,retry).granted).toBe(true);
+      app.sessionRunnerAck(projectId,{...retry,turnId:'revision',outcome:'started'});
+      await call(client,'task_checkpoint',{projectId,taskId,stage:'acceptance',acceptance,blockers:['unresolved issue'],verification:[{command:'test',status:'passed'}]});
+      app.sessionRunnerFinish(projectId,{...retry,outcome:'completed',turnId:'revision',result:'blocked'});
+      expect(app.taskDetail(projectId,taskId).awaitingUser).toBeUndefined();
+      expect(()=>app.completeTask(projectId,taskId,undefined,{confirmReview:true,expectedRevision:latest()})).toThrow('本轮已交接');
+    } finally {
+      app.close();
+      await client.close();
+      await server.close();
+    }
+  });
+
   it("routes native execution through dedicated sessions and releases only accepted dependencies", async () => {
     const server = createMcpServer();
     const client = new Client({ name: 'native', version: '1' });
@@ -605,12 +660,48 @@ describe("Project Context MCP", () => {
       bind(taskId,thread);
       const initial = start(taskId,thread,'first');
       pass(taskId);
+      app.checkpoint(projectId,taskId,{deliveries:[{kind:'artifact',path:'out.png'}]});
       await invoke({action:'append',taskId,requestId:'next',text:'extra work'});
       app.sessionRunnerFinish(projectId,initial);
       expect(app.task(projectId,taskId).status).toBe('in_progress');
       const next = start(taskId,thread,'second');
+      expect(await invoke({action:'status',taskId})).toMatchObject({
+        previousEvidence:{deliveries:[{kind:'artifact',path:'out.png'}],verificationSummary:{total:1,unresolved:0}},
+        checkpoint:{verification:[],deliveries:[]},progress:{active:false,passed:0,total:1},
+      });
       app.sessionRunnerFinish(projectId,next);
       expect(app.task(projectId,taskId).status).toBe('in_progress');
+      expect(app.task(projectId,taskId).checkpoint.blockers[0]).toContain('缺少实际验证记录');
+      const route={action:'route',taskId,requestId:'route-1',text:'new instruction'};
+      const routed=await invoke(route);
+      expect(routed).toMatchObject({taskId,append:true});
+      const running=start(taskId,thread,'run-control');
+      const expectedDeliveries=[{kind:'artifact',path:'demo.exe',launch:true}];
+      await call(client,'task_checkpoint',{projectId,taskId,expectedDeliveries});
+      const pause={action:'pause',taskId,requestId:'pause-1'};
+      expect(await invoke(pause)).toMatchObject({stage:'paused',stopping:true});
+      expect(app.pipelineStopRequested(projectId,taskId)).toBe(true);
+      expect(()=>pass(taskId)).toThrow();
+      expect(()=>app.completeTask(projectId,taskId,{stage:'acceptance'})).toThrow('原生任务已暂停');
+      expect(()=>app.controlPipeline(projectId,taskId,'cancel','pause-1')).toThrow('该请求已用于其他操作');
+      const resume={action:'resume',taskId,requestId:'resume-1'};
+      expect((await client.callTool({name:'task_instruction',arguments:{...resume,projectId}})).isError).toBe(true);
+      app.sessionRunnerFinish(projectId,{...running,outcome:'interrupted'});
+      expect(await invoke(resume)).toMatchObject({stage:'executing'});
+      await invoke(resume);
+      expect(await invoke(pause)).toMatchObject({stage:'executing'});
+      expect(app.taskDetail(projectId,taskId).instructions.filter(i=>i.status==='pending')).toHaveLength(1);
+      const resumed=start(taskId,thread,'resumed');
+      expect(app.task(projectId,taskId).checkpoint.expectedDeliveries).toEqual(expectedDeliveries);
+      app.sessionRunnerFinish(projectId,{...resumed,outcome:'failed'});
+      await invoke({action:'cancel',taskId,requestId:'stop-1'});
+      expect(await invoke(route)).toMatchObject({taskId,append:true});
+      const child=await invoke({...route,requestId:'child'});
+      expect(child.taskId).not.toBe(taskId);
+      expect(await invoke({...route,requestId:'child'})).toEqual(child);
+      const expectedRevision=app.taskHistory(projectId,taskId).items[0]!.sequence;
+      app.reopenTask(projectId,taskId,'verify retry',{expectedRevision,requestId:'reopen-control'});
+      expect(await invoke({action:'cancel',taskId,requestId:'stop-1'})).toMatchObject({status:'in_progress'});
       const other = join(tempRoot,'other');
       await mkdir(other);
       const downstream = (await app.openProject(other)).id;
@@ -626,11 +717,37 @@ describe("Project Context MCP", () => {
       const failed = start(upstream,session,'failed');
       pass(upstream);
       app.sessionRunnerFinish(projectId,{...failed,outcome:'failed'});
+      expect(()=>app.completeTask(projectId,upstream)).toThrow('尚未收到原生会话成功回执');
       expect((await graph())[1]).toMatchObject({blockedBy:[projectId]});
       await invoke({action:'append',taskId:upstream,requestId:'retry',text:'try again'});
       const finish = start(upstream,session,'last');
       pass(upstream);
+      const revision=(await execFileAsync('git',['rev-parse','HEAD'],{cwd:projectRoot})).stdout.trim();
+      const delivery={projectId,taskId:upstream,changedFiles:['README.md','old.txt'],deliveries:[
+        {kind:'artifact',path:'build.zip'},{kind:'commit',revision},{kind:'deleted',path:'old.txt'}]};
+      await call(client,'task_checkpoint',delivery);
+      expect(await invoke({action:'status',taskId:upstream})).toMatchObject({verificationSummary:{total:1,unresolved:0}});
       app.sessionRunnerFinish(projectId,finish);
+      expect(app.task(projectId,upstream).checkpoint.blockers[0]).toContain('build.zip');
+      expect((await graph())[1]).toMatchObject({blockedBy:[projectId]});
+      expect(app.localSessionProvisionList(downstream)).toEqual([]);
+      await writeFile(join(projectRoot,'build.zip'),'');
+      expect(()=>app.completeTask(projectId,upstream,{blockers:[]})).toThrow('产物缺失');
+      await writeFile(join(projectRoot,'build.zip'),'test fixture');
+      expect(()=>app.completeTask(projectId,upstream,{blockers:[],deliveries:[{kind:'commit',revision:'0'.repeat(40)}]})).toThrow('HEAD');
+      for(const path of ['../project/README.md','missing.txt','docs']) {
+        expect(()=>app.completeTask(projectId,upstream,{blockers:[],changedFiles:[path]})).toThrow('变更文件');
+      }
+      expect(()=>app.completeTask(projectId,upstream,{blockers:[],deliveries:[{kind:'deleted',path:'README.md'}]})).toThrow('删除结果');
+      await invoke({action:'append',taskId:upstream,requestId:'fixed',text:'verify artifact'});
+      const fixed=start(upstream,session,'verified');
+      expect(app.task(projectId,upstream).checkpoint.deliveries).toEqual([]);
+      await call(client,'task_checkpoint',{projectId,taskId:upstream,expectedDeliveries:[{kind:'artifact',path:'build.zip'}]});
+      expect(()=>app.checkpoint(projectId,upstream,{expectedDeliveries:[]})).toThrow('交付目标');
+      await writeFile(join(projectRoot,'build.zip'),'rebuilt test fixture');
+      pass(upstream);
+      await call(client,'task_checkpoint',{...delivery,blockers:[]});
+      app.sessionRunnerFinish(projectId,fixed);
       expect(await graph()).toMatchObject([{status:'completed'},{blockedBy:[]}]);
       expect(app.localSessionProvisionList(downstream)).toEqual([nodes[1]!.taskId]);
     } finally {

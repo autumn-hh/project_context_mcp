@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import type { Socket } from "node:net";
@@ -23,8 +23,7 @@ export interface CodexDaemon {
   close(): void;
 }
 
-function proxyCommand() {
-  const args = ["app-server", "proxy"];
+function proxyCommand(args = ["app-server", "proxy"]) {
   if (process.env.CODEX_CLI_PATH) return { file: process.env.CODEX_CLI_PATH, args };
   if (process.platform !== "win32") return { file: "codex", args };
   for (const raw of (process.env.PATH ?? "").split(delimiter)) {
@@ -39,6 +38,14 @@ function proxyCommand() {
     }
   }
   throw new Error("找不到 Codex，请先安装 Codex CLI 并将它加入 PATH。");
+}
+
+// Only the installed executor calls this, never a read-only MCP client.
+export function ensureLocalDaemon(){
+  const {file,args}=proxyCommand(['app-server','daemon','start']);
+  execFile(file,args,{windowsHide:true,timeout:30000},error=>{
+    if(error)console.error('Codex daemon start failed',error.code);
+  });
 }
 
 // The proxy forwards raw bytes over its two pipes, including the WebSocket HTTP upgrade.

@@ -33,6 +33,9 @@
     "docs/remote-storage-team-sync-execution-plan.md"
   ],
   "scripts": {
+    "upgrade:local": "node scripts/local-release.mjs",
+    "rollback:local": "node scripts/local-release.mjs rollback",
+    "executor:local": "node scripts/executor-guard.mjs",
     "prepack": "npm run build",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",

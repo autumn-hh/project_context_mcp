@@ -274,3 +274,13 @@ it("preserves a v13 CodeTerminal link, in-flight delivery and request receipt du
   sessionRunnerFinish(agent, { ...target, outcome: "completed", turnId: "old-turn", result: "原轮次结果" });
   expect(agent.pragma("foreign_key_check")).toEqual([]);
 });
+
+it('rejects stale review actions but replays an identical request after the revision advances',()=>{
+  const task=startTask(writer,'review');
+  const expectedRevision=taskDetail(writer,task.id).revision;
+  const input={taskId:task.id,expectedRevision,text:'verify',requestId:'review1'};
+  const result=dispatchTask(writer,input);
+  expect(dispatchTask(agent,input).instruction.id).toBe(result.instruction.id);
+  expect(()=>dispatchTask(agent,{...input,requestId:'review2'})).toThrow();
+  expect(listTaskInstructions(writer,task.id)).toHaveLength(1);
+});

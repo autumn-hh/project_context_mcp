@@ -23,6 +23,7 @@ export interface LocalExecutionBinding {
 export const dispatchTaskSchema = z.object({
   taskId: identifier.optional(), text: message, requestId: identifier, sessionUrl: taskSessionUrlSchema.optional(),
   localExecution: localExecutionSchema.optional(),
+  expectedRevision: z.number().int().nonnegative().optional(),
 }).strict();
 export const claimTaskInstructionSchema = z.object({
   taskId: identifier.optional(), instructionId: identifier.optional(), workerId: identifier,
@@ -110,6 +111,7 @@ export function dispatchTask(db: SqliteDatabase, input: z.input<typeof dispatchT
   return db.transaction(() => {
     const existing = dispatchReceipt(db, validated);
     if (existing) return existing;
+    if (taskId && validated.expectedRevision !== undefined) checkRevision(db,taskId,validated.expectedRevision);
     const task = taskId === undefined ? startTask(db, text, { source, stage: "backlog" }) : getTask(db, taskId);
     if (task.status !== "in_progress") throw new ProjectContextError("TASK_REOPEN_REQUIRED", "请先重新打开任务，再补充指令。");
     if (sessionUrl || localExecution) {

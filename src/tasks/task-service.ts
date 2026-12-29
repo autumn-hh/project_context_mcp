@@ -1,3 +1,4 @@
+import { deliveriesSchema, deliveryIssue, expectedDeliveriesSchema, type ExpectedDeliveries, type DeliveryEvidence } from './delivery-evidence.js';
 import type { SqliteDatabase } from "../storage/database.js";
 import { createId, nowIso } from "../shared/ids.js";
 import { ProjectContextError } from "../shared/errors.js";
@@ -10,6 +11,8 @@ export interface TaskCheckpoint extends TaskWorkflow {
   completed: string[];
   next: string[];
   changedFiles: string[];
+  deliveries?: DeliveryEvidence;
+  expectedDeliveries?: ExpectedDeliveries;
   verification: Array<{ command: string; status: string; summary?: string }>;
   blockers: string[];
   risks: string[];
@@ -122,11 +125,25 @@ export function checkpointTask(
       throw new ProjectContextError('TASK_UPDATE_CONFLICT', '任务已更新，请刷新后再保存。');
     }
     const merged = mergeCheckpoint(current.checkpoint, checkpoint);
+    if (checkpoint.expectedDeliveries !== undefined && source !== 'mcp:pipeline' && current.checkpoint.expectedDeliveries?.length &&
+        db.prepare("SELECT 1 FROM task_events WHERE task_id=? AND kind='created' AND source='mcp:pipeline'").get(taskId) &&
+        !current.checkpoint.expectedDeliveries.every(goal => merged.expectedDeliveries?.some(next => canonicalJson(next) === canonicalJson(goal)))) {
+      throw new ProjectContextError('TASK_TRANSITION_BLOCKED','本轮已登记的交付目标不能在验收时移除，请在新指令中修订目标');
+    }
+    if (current.checkpoint.stage === 'paused' &&
+        source !== 'mcp:control' && (merged.stage !== 'paused' || merged.waitingReason !== current.checkpoint.waitingReason) &&
+        db.prepare("SELECT 1 FROM task_events WHERE task_id=? AND kind='created' AND source='mcp:pipeline'").get(taskId)) {
+      throw new ProjectContextError('TASK_TRANSITION_BLOCKED','原生任务已暂停，请先恢复');
+    }
     validateWorkflow(merged);
     if (current.status !== 'in_progress' && (canonicalJson(merged.next) !== canonicalJson(current.checkpoint.next)
+      || (canonicalJson(merged.changedFiles) !== canonicalJson(current.checkpoint.changedFiles) &&
+        db.prepare("SELECT 1 FROM task_events WHERE task_id=? AND kind='created' AND source='mcp:pipeline'").get(taskId))
       || canonicalJson(merged.blockers) !== canonicalJson(current.checkpoint.blockers)
       || canonicalJson(merged.acceptance ?? []) !== canonicalJson(current.checkpoint.acceptance ?? [])
       || canonicalJson(merged.verification) !== canonicalJson(current.checkpoint.verification)
+      || canonicalJson(merged.deliveries ?? []) !== canonicalJson(current.checkpoint.deliveries ?? [])
+      || canonicalJson(merged.expectedDeliveries ?? []) !== canonicalJson(current.checkpoint.expectedDeliveries ?? [])
       || merged.stage !== current.checkpoint.stage)) {
       throw new ProjectContextError('TASK_REOPEN_REQUIRED', 'Closed tasks only accept explanatory notes. Reopen before adding required work or verification.');
     }
@@ -140,19 +157,67 @@ export function checkpointTask(
   }).immediate();
 }
 
+/** User acceptance applies only to the original handoff, never to a reopened or edited snapshot. */
+export function awaitingNativeReview(db: SqliteDatabase, task: TaskRecord) {
+  const c = task.checkpoint;
+  const pending = c.acceptance?.filter(item => item.status === 'pending') ?? [];
+  return task.status === 'in_progress' && c.stage === 'acceptance' && pending.length === 1 &&
+    pending[0]?.criterion === '等待用户验收' && !c.next.length && !c.blockers.length &&
+    c.verification.length > 0 && !summarizeVerification(c.verification).unresolved &&
+    c.acceptance?.every(item => item.status === 'pending' || item.evidence?.trim()) &&
+    db.prepare('SELECT source FROM task_events WHERE task_id=? ORDER BY sequence DESC LIMIT 1').pluck().get(task.id) === 'agent:result';
+}
+
 export function completeTask(
-  db: SqliteDatabase, taskId: string, checkpoint?: TaskCheckpointPatch, options: Pick<TaskCheckpointOptions, 'source' | 'expectedRevision'> = {},
+  db: SqliteDatabase, taskId: string, checkpoint?: TaskCheckpointPatch, options: Pick<TaskCheckpointOptions, 'source' | 'expectedRevision'> & {projectRoot?:string; confirmReview?:boolean} = {},
 ): TaskRecord {
   const source = validateIdentifier(options.source ?? "local", "source", 80);
   return db.transaction(() => {
     const current = getTask(db, taskId);
-    if (current.status === "completed") return current;
+    if (options.confirmReview && (checkpoint || options.expectedRevision === undefined)) {
+      throw new ProjectContextError('INVALID_TASK_OPTIONS','确认验收必须提供当前任务版本，且不能同时改写验收内容');
+    }
+    if (current.status === "completed") {
+      if (options.confirmReview) {
+        const last = db.prepare('SELECT sequence,source FROM task_events WHERE task_id=? ORDER BY sequence DESC LIMIT 2')
+          .all(taskId) as {sequence:number;source:string}[];
+        if (last[0]?.source !== 'mcp:review' || last[1]?.sequence !== options.expectedRevision) {
+          throw new ProjectContextError('TASK_UPDATE_CONFLICT','任务已经完成，请刷新验收结果');
+        }
+      }
+      return current;
+    }
     checkRevision(db, taskId, options.expectedRevision);
     if (current.status !== "in_progress") {
       throw new ProjectContextError("TASK_TRANSITION_BLOCKED", `Only an in-progress task can be completed: ${taskId}`);
     }
+    const native = db.prepare("SELECT 1 FROM task_events WHERE task_id=? AND kind='created' AND source='mcp:pipeline'").get(taskId);
+    if (current.checkpoint.stage === 'paused' && native) {
+      throw new ProjectContextError('TASK_TRANSITION_BLOCKED','原生任务已暂停，请先恢复');
+    }
+    if (options.confirmReview) {
+      if (!native || !awaitingNativeReview(db,current)) {
+        throw new ProjectContextError('TASK_ACCEPTANCE_REQUIRED','仅可确认原生会话本轮已交接且仅等待用户验收的任务');
+      }
+      checkpoint = {acceptance:current.checkpoint.acceptance!.map(item => item.status === 'pending'
+        ? {...item,status:'passed',evidence:'用户确认验收任务版本 ' + options.expectedRevision} : item)};
+    }
     const finalCheckpoint = checkpoint ? mergeCheckpoint(current.checkpoint, checkpoint) : current.checkpoint;
     const issues = completionIssues(finalCheckpoint);
+    if (native) {
+      if (finalCheckpoint.stage !== 'acceptance' || !finalCheckpoint.verification.length) issues.push('原生任务需要验收阶段和实际验证记录');
+      const outcome = db.prepare(`SELECT d.state FROM task_session_deliveries d JOIN task_instructions i ON i.id=d.instruction_id
+        WHERE i.task_id=? ORDER BY d.sequence DESC LIMIT 1`).pluck().get(taskId);
+      if (outcome !== 'completed') issues.push('尚未收到原生会话成功回执');
+      if (!issues.length) {
+        const reservedAt = db.prepare("SELECT recorded_at FROM task_events WHERE task_id=? AND source='terminal:reserved' ORDER BY sequence DESC LIMIT 1").pluck().get(taskId) as string | undefined;
+        const issue = options.projectRoot ? deliveryIssue(options.projectRoot,finalCheckpoint.changedFiles,finalCheckpoint.deliveries,{
+          expected:[...(current.checkpoint.expectedDeliveries ?? []),...(checkpoint?.expectedDeliveries ?? [])],
+          verification:finalCheckpoint.verification, reservedAt:reservedAt ?? '',
+        }) : '缺少原生项目根目录';
+        if (issue) issues.push(issue);
+      }
+    }
     if (db.prepare("SELECT 1 FROM task_instructions WHERE task_id = ? AND status IN ('pending', 'claimed') LIMIT 1").get(taskId)) {
       issues.push('仍有未处理的下发指令，请先领取并回写处理结果。');
     }
@@ -235,6 +300,8 @@ function workflow(value: TaskWorkflow): TaskWorkflow {
 
 function validateWorkflow(checkpoint: TaskCheckpoint): void {
   workflow(checkpoint);
+  if (checkpoint.deliveries !== undefined) deliveriesSchema.parse(checkpoint.deliveries);
+  if (checkpoint.expectedDeliveries !== undefined) expectedDeliveriesSchema.parse(checkpoint.expectedDeliveries);
   if (['waiting','paused'].includes(checkpoint.stage ?? '') && !checkpoint.waitingReason?.trim()) {
     throw new ProjectContextError('INVALID_TASK_STAGE', 'Waiting or paused tasks require a reason; pause only on explicit user instruction.');
   }

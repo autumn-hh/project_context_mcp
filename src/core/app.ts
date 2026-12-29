@@ -1,3 +1,7 @@
+import { executorHealth } from '../runtime/health.js';
+import { executionState, nativeProgress, previousEvidence } from '../tasks/native-progress.js';
+import { summarizeVerification } from '../tasks/task-verification.js';
+import { createHash } from "node:crypto";
 import { indexMigrationPreview } from "../maintenance/index-migration-preview.js";
 import { checkMigrationSpace, migrationFailureMessage, type MigrationMode, type MigrationSpaceCheck } from "../maintenance/migration-space.js";
 import type { SqliteDatabase } from "../storage/database.js";
@@ -59,6 +63,7 @@ import {
   checkpointTask,
   cancelTask,
   completeTask,
+  awaitingNativeReview,
   completionIssues,
   reopenTask,
   listTasks,
@@ -132,6 +137,10 @@ type IndexReport = IndexResult & {
 
 function isPipelineTask(db: SqliteDatabase, taskId: string) {
   return !!db.prepare("SELECT 1 FROM task_events WHERE task_id=? AND kind='created' AND source='mcp:pipeline'").get(taskId);
+}
+
+function activeTurn(db: SqliteDatabase, taskId: string) {
+  return !!db.prepare("SELECT 1 FROM task_session_deliveries d JOIN task_instructions i ON i.id=d.instruction_id WHERE i.task_id=? AND d.state IN ('reserved','unknown','started')").get(taskId);
 }
 
 function coveredSince(db: SqliteDatabase, time: string, requireContent: boolean): boolean {
@@ -628,6 +637,66 @@ export class ProjectContextApp {
     return this.withDb(projectId, db => dispatchTask(db, input, source));
   }
 
+  // Serialize retries and routing with runner completion in the same project database.
+  routePipeline(projectId: string, input: {taskId?: string | undefined, requestId: string, text: string}) {
+    if (this.projects.get(projectId).archivedAt) throw new ProjectContextError('PROJECT_ARCHIVED', '项目已归档');
+    return this.withDb(projectId, db => db.transaction(() => {
+      const {taskId, requestId, text} = input;
+      const previous = taskId ? getTask(db, taskId) : undefined;
+      if (taskId && !isPipelineTask(db, taskId)) throw new ProjectContextError('INVALID_TASK_OPTIONS','只能关联原生执行任务');
+      const receipt = db.prepare('SELECT kind FROM task_instructions WHERE request_id=?').pluck().get(requestId);
+      const append = !!previous && (receipt ? receipt === 'followup' : previous.status === 'in_progress');
+      const args = append ? {taskId: previous!.id, requestId, text} : {
+        requestId, localExecution: {mode:'new' as const},
+        text: previous ? '上次任务 '+previous.id+'，请先核对其交付记录，按本轮用户要求继续修改。\n'+text : text
+      };
+      if (args.text.length > 4000) throw new ProjectContextError('INVALID_TASK_OPTIONS','原文超出 MCP 单条限制，未投递');
+      if (append && !receipt && !taskLocalExecution(db,previous!.id)) throw new ProjectContextError('TASK_UPDATE_CONFLICT','任务尚未就绪');
+      return {...dispatchTask(db,args,'mcp:pipeline'), append};
+    }).immediate());
+  }
+
+  pipelineStopRequested(projectId: string, taskId: string) {
+    return this.withDb(projectId, db => {
+      if (!isPipelineTask(db, taskId)) return false;
+      const task = getTask(db, taskId);
+      return task.status === 'cancelled' || task.checkpoint.stage === 'paused';
+    });
+  }
+
+  controlPipeline(projectId: string, taskId: string, action: 'pause'|'resume'|'cancel', requestId: string) {
+    if (this.projects.get(projectId).archivedAt) throw new ProjectContextError('PROJECT_ARCHIVED', '项目已归档');
+    return this.withDb(projectId, db => db.transaction(() => {
+      if (!isPipelineTask(db,taskId)) throw new ProjectContextError('INVALID_TASK_OPTIONS','只允许控制原生任务');
+      const task = getTask(db,taskId);
+      const key = 'control:'+createHash('sha256').update(requestId).digest('hex');
+      const options = {source:'mcp:control',requestId:key};
+      const prior = db.prepare('SELECT payload_hash FROM task_checkpoint_requests WHERE task_id=? AND request_id=?').get(taskId,key) as {payload_hash:string}|undefined;
+      const active = activeTurn(db,taskId);
+      if (action === 'cancel') {
+        const hash = createHash('sha256').update('cancel').digest('hex');
+        if (prior && prior.payload_hash !== hash) throw new ProjectContextError('TASK_REQUEST_CONFLICT','该请求已用于其他操作');
+        if (!prior) {
+          cancelTask(db,taskId,{source:options.source});
+          db.prepare('INSERT INTO task_checkpoint_requests (task_id,request_id,payload_hash) VALUES (?,?,?)').run(taskId,key,hash);
+        }
+      } else if (action === 'pause') {
+        if (!prior && (task.status !== 'in_progress' || task.checkpoint.stage === 'waiting'))
+          throw new ProjectContextError('TASK_TRANSITION_BLOCKED','任务已结束或仍在等待前置条件');
+        checkpointTask(db,taskId,{stage:'paused',waitingReason:'用户请求暂停'},options);
+      } else {
+        if (!prior && (task.status !== 'in_progress' || task.checkpoint.stage !== 'paused' || active))
+          throw new ProjectContextError('TASK_TRANSITION_BLOCKED','请等待原生会话确认暂停后恢复');
+        checkpointTask(db,taskId,{stage:'executing',waitingReason:''},options);
+        if (!prior && !db.prepare("SELECT 1 FROM task_instructions WHERE task_id=? AND status='pending'").get(taskId)) {
+          dispatchTask(db,{taskId,requestId:key,text:'请核对上次执行记录和实际工作区，从暂停处继续未完成的任务，避免重复已完成的操作。'},'mcp:pipeline');
+        }
+      }
+      const current = getTask(db,taskId);
+      return {taskId,status:current.status,stage:current.checkpoint.stage,stopping:active && (current.status === 'cancelled' || current.checkpoint.stage === 'paused')};
+    }).immediate());
+  }
+
   findDispatchedTask(projectId: string, input: Parameters<typeof findDispatchedTask>[1]) {
     return this.withDb(projectId, db => findDispatchedTask(db, input));
   }
@@ -694,12 +763,23 @@ export class ProjectContextApp {
       if (receipt.granted && isPipelineTask(db, receipt.taskId)) {
         // Invalidate old evidence before turn/start. A delayed ACK must preserve new checkpoints.
         const { checkpoint } = getTask(db, receipt.taskId);
-        checkpointTask(db, receipt.taskId, { stage: 'executing', verification: [],
+        const resume = db.prepare("SELECT 1 FROM task_instructions WHERE id=? AND request_id LIKE 'control:%'").get(receipt.instructionId);
+        checkpointTask(db, receipt.taskId, { stage: 'executing', verification: [], deliveries: [],
+          expectedDeliveries:resume ? checkpoint.expectedDeliveries ?? [] : [],
           acceptance: (checkpoint.acceptance ?? []).map(({ criterion }) => ({ criterion, status: 'pending' })),
         }, { source: 'mcp:pipeline' });
         receipt.text += '\n\n持久任务 projectId=' + projectId + ' taskId=' + receipt.taskId +
           '。复用此任务，通过 task_checkpoint 记录实际进度。验收通过时提交 stage=acceptance、summary、changedFiles、' +
           '带证据的 acceptance、实际 verification，清空 next 和 blockers。未通过时记录待办和阻塞。' +
+          '只按用户要求登记验收条件。执行回归不等于全仓零失败。改动前在同一环境记录相关测试基线和失败用例，保留用户改动。' +
+          '在开始、修改、验证和修复节点更新简短 summary 和验收项。对比前后失败用例及原因，新增或受影响的失败在原轮次内修复并复测，最多两轮。' +
+          '环境问题先尝试兼容命令。仅对已证明无关且非必需的旧失败，把原始结果、基线证据及排除原因记录在 risks 和 summary，verification 保留必要验证的真实结果。禁止把失败写成通过。' +
+          '证据不足时保留产物，提交 stage=acceptance、待核实项和 blockers。用户要求等待验收时将唯一剩余验收条件“等待用户验收”列为 pending，保持验收阶段。' +
+          '纯追问只解释原任务，查看 task_instruction status 的 previousEvidence 或 task_history，勿重做、增加验收条件或用历史证据通过新改动。' +
+          '在执行前按本轮目标用 expectedDeliveries 登记交付清单，例如 [{"kind":"artifact","path":"dist/app.exe","launch":true},{"kind":"commit","push":{"remote":"origin","branch":"main"}}]。只登记用户实际要求。' +
+          'changedFiles 填项目相对文件路径。交付本轮生成的产物、删除文件或提交代码时，在 deliveries 列出全部对应凭据，' +
+          '例如 [{"kind":"artifact","path":"dist/app.exe"},{"kind":"deleted","path":"old.ts"},{"kind":"commit","revision":"完整 HEAD 哈希"}]。' +
+          '需启动验收时产物附 launchCommand 并在 verification 记录包含该路径的实际启动命令与观察结果。要求推送时提交附同一 push，在 verification 记录 git ls-remote --heads origin refs/heads/main（替换实际远端和分支），summary 只填对应输出行。' +
           'MCP 在本轮成功回写后核对验收并关闭任务，无需调用 task_complete 或领取指令。';
       }
       return receipt;
@@ -716,10 +796,27 @@ export class ProjectContextApp {
         .pluck().get(input.instructionId) as string | undefined;
       const receipt = sessionRunnerFinish(db, input);
       if (id && receipt.state === 'completed' && isPipelineTask(db, id)) {
-        const { checkpoint } = getTask(db, id);
-        if (checkpoint.stage === 'acceptance' && checkpoint.verification.length && !completionIssues(checkpoint).length &&
-            !db.prepare("SELECT 1 FROM task_instructions WHERE task_id=? AND status IN ('pending','claimed')").get(id)) {
-          generateTaskCandidates(db, completeTask(db, id, undefined, { source: 'mcp:pipeline' }));
+        const task = getTask(db, id);
+        const { checkpoint } = task;
+        if (checkpoint.stage === 'paused' || checkpoint.stage === 'waiting' || checkpoint.blockers.length ||
+            db.prepare("SELECT 1 FROM task_instructions WHERE task_id=? AND status IN ('pending','claimed')").get(id)) return receipt;
+        // A requested human review is a valid handoff, not a failed turn.
+        if (awaitingNativeReview(db,task)) return receipt;
+        const missing = completionIssues(checkpoint);
+        if (!checkpoint.verification.length) missing.push('缺少实际验证记录');
+        if (checkpoint.stage !== 'acceptance') missing.push('未提交验收阶段');
+        if (missing.length) {
+          checkpointTask(db,id,{stage:'acceptance',blockers:['会话已结束，尚未通过验收。' + missing.join(' ')]},{source:'mcp:pipeline'});
+        } else {
+          try {
+            generateTaskCandidates(db, completeTask(db, id, undefined, {
+              source: 'mcp:pipeline', projectRoot: this.projects.get(projectId).rootPath,
+            }));
+          } catch (error) {
+            // Commit the terminal receipt even when a declared delivery is missing.
+            if (!(error instanceof ProjectContextError) || error.code !== 'TASK_ACCEPTANCE_REQUIRED') throw error;
+            checkpointTask(db,id,{blockers:['交付核验未通过，' + error.message]}, {source:'mcp:pipeline'});
+          }
         }
       }
       return receipt;
@@ -732,7 +829,7 @@ export class ProjectContextApp {
 
   completeTask(projectId: string, taskId: string, checkpoint?: TaskCheckpointPatch, options: Parameters<typeof completeTask>[3] = {}): TaskRecord {
     return this.withDb(projectId, (db) => {
-      const task = completeTask(db, taskId, checkpoint, options);
+      const task = completeTask(db, taskId, checkpoint, {...options, projectRoot:this.projects.get(projectId).rootPath});
       generateTaskCandidates(db, task);
       return task;
     });
@@ -755,12 +852,31 @@ export class ProjectContextApp {
   }
 
   taskDetail(projectId: string, taskId: string) {
-    return this.withDb(projectId, db => db.transaction(() => ({
-      ...taskDetail(db, taskId),
-      instructions: listTaskInstructions(db, taskId),
-      sessionUrl: taskSessionUrl(db, taskId),
-      localExecution: taskLocalExecution(db, taskId),
-    }))());
+    return this.withDb(projectId, db => this.readTaskDetail(db, taskId));
+  }
+
+  readTaskDetail(db: SqliteDatabase, taskId: string, blockedBy: string[] = []) {
+    return db.transaction(() => {
+      const task = taskDetail(db,taskId);
+      const instructions = listTaskInstructions(db,taskId);
+      const pipeline = isPipelineTask(db,taskId);
+      const previous = pipeline && instructions.length>1 ? previousEvidence(db,taskId) : undefined;
+      const {current,unresolved} = summarizeVerification(task.checkpoint.verification);
+      const detail = {
+        ...task,
+        verificationSummary:{total:current.length,unresolved},
+        ...(pipeline && activeTurn(db,taskId) &&
+          (task.status === 'cancelled' || task.checkpoint.stage === 'paused') && {stopping:true}),
+        instructions,
+        ...(pipeline && {progress:nativeProgress(this.storageRoot,task,instructions,db)}),
+        ...(pipeline && instructions[0]?.deliveryStatus==='completed' && awaitingNativeReview(db,task) && {awaitingUser:true}),
+        ...(previous && {previousEvidence:previous}),
+        sessionUrl: taskSessionUrl(db, taskId),
+        localExecution: taskLocalExecution(db, taskId),
+      };
+      const executor = executorHealth(this.storageRoot);
+      return {...detail, executor, ...(pipeline && {execution:executionState(detail,executor.state,blockedBy)})};
+    })();
   }
 
   queryTasks(input: TaskQueryInput = {}) {

@@ -1,3 +1,4 @@
+import { observeActivity } from './native-progress.js';
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -8,12 +9,13 @@ import { CodexRpcError, connectCodexDaemon, type CodexDaemon } from "./codex-dae
 import { readSelectableLocalThread, sameWorkspace, workspaceKey as pathKey, threadResponse, type CodexRpc } from "./local-codex.js";
 import { LOCAL_EXECUTION_PROJECT_ID } from "./task-dispatch.js";
 import type { Delivery, Pending } from "./session-runner.js";
+import { advanceNativePlans } from './task-plan.js';
 
 type Rpc = CodexRpc;
 const projectsSchema = z.object({ projects: z.array(z.object({ id: z.uuid(), path: z.string() })) });
 const threadSchema = z.object({ thread: z.object({ id: z.string(), cwd: z.string(), status: z.object({ type: z.string() }) }) });
 const itemSchema = z.object({
-  type: z.string(), text: z.string().optional(), phase: z.string().nullable().optional(),
+  type: z.string(), command: z.string().nullish().catch(undefined), text: z.string().optional(), phase: z.string().nullable().optional(),
   clientId: z.string().nullable().optional(), content: z.unknown().optional(),
 });
 const turnSchema = z.object({
@@ -46,50 +48,57 @@ export async function runSessionInstruction(app: ProjectContextApp, localProject
   projectId: string, job: Pending | Delivery, rpc: Rpc) {
   const sessionId = job.sessionId;
   let thread: z.infer<typeof threadSchema>["thread"];
-  const dedicated = job.localMode === "new" && !("deliveryId" in job);
+  const dedicated = projectId === LOCAL_EXECUTION_PROJECT_ID && job.localMode === "new";
   const selected = projectId === LOCAL_EXECUTION_PROJECT_ID && job.localMode === "existing" && !("deliveryId" in job);
   try {
     if (selected) thread = await readSelectableLocalThread(rpc, root, sessionId);
     else ({ thread } = threadSchema.parse(await rpc.request("thread/read", { threadId: sessionId, includeTurns: false })));
   } catch (error) {
     if (!dedicated || !(error instanceof CodexRpcError) || !/^thread not loaded:/i.test(error.message)) throw error;
-    // A daemon restart may lose a newly allocated thread before its first rollout exists.
+    // Recover the original thread after a daemon restart, including sends awaiting a receipt.
     thread = { id:sessionId, cwd:root, status:{type:"notLoaded"} };
   }
   if (thread.id !== sessionId || !await sameWorkspace(thread.cwd, root)) return;
-  if ("deliveryId" in job) {
-    // A reconnect can see a turn even after the UI that sent it has gone away.
-    const turn = await findDeliveredTurn(rpc, job);
-    if (!turn) {
-      // A process may die between reserving and writing the request. Only release it after
-      // the original call has timed out and the *entire* authoritative idle history agrees.
-      if (!job.turnId && thread.status.type === "idle" && Date.now() - Date.parse(job.updatedAt) > 120_000) {
-        app.sessionRunnerAck(localProjectId, { projectId, sessionId, instructionId: job.instructionId,
-          deliveryId: job.deliveryId, outcome: "retry" });
-      }
-      return;
-    }
-    const receipt = { projectId, sessionId, instructionId: job.instructionId, deliveryId: job.deliveryId, turnId: turn.id };
-    if (job.state !== "started") app.sessionRunnerAck(localProjectId, { ...receipt, outcome: "started" });
-    if (turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted") {
-      const answer = turn.items.filter(item => item.type === "agentMessage" && item.text?.trim()
-        && (!item.phase || item.phase === "final_answer")).at(-1)?.text;
-      const result = turn.status === "completed" ? (answer || "会话轮次已结束，未返回最终文字。")
-        : (turn.error?.message || (turn.status === "interrupted" ? "会话轮次已中断。" : "会话执行失败。"));
-      app.sessionRunnerFinish(localProjectId, { ...receipt, result, outcome: turn.status });
-    }
-    return;
-  }
   if ((dedicated || selected) && thread.status.type === "notLoaded") {
     try {
       const resumed = threadResponse.parse(await rpc.request("thread/resume", { threadId: sessionId, excludeTurns: true }));
       if (resumed.thread.id !== sessionId || resumed.thread.parentThreadId || !await sameWorkspace(resumed.thread.cwd, root)) return;
       thread = resumed.thread;
     } catch (error) {
-      if (dedicated && error instanceof CodexRpcError && /^no rollout found for thread id /i.test(error.message) &&
+      // A missing rollout is not evidence that a reserved or uncertain delivery never ran.
+      if (dedicated && !("deliveryId" in job) && error instanceof CodexRpcError && /^no rollout found for thread id /i.test(error.message) &&
         app.localSessionProvisionRetryEmpty(localProjectId, job.taskId, sessionId)) return;
       throw error;
     }
+  }
+  if ("deliveryId" in job) {
+    // A reconnect can see a turn even after the UI that sent it has gone away.
+    const turn = await findDeliveredTurn(rpc, job);
+    if (!turn) {
+      // A lost response or a crash after sending can leave no visible history yet.
+      // Only an explicit turn/start rejection authorizes another send.
+      if (job.state === 'reserved' && !job.turnId && Date.now() - Date.parse(job.updatedAt) > 120_000) {
+        app.sessionRunnerAck(localProjectId, { projectId, sessionId, instructionId: job.instructionId,
+          deliveryId: job.deliveryId, outcome: "unknown" });
+      }
+      return;
+    }
+    const receipt = { projectId, sessionId, instructionId: job.instructionId, deliveryId: job.deliveryId, turnId: turn.id };
+    if (job.state !== "started") app.sessionRunnerAck(localProjectId, { ...receipt, outcome: "started" });
+    if (job.localMode === 'new' && app.storageRoot) {
+      observeActivity(app.storageRoot,job.instructionId,turn.status==='inProgress'?turn.items:undefined);
+    }
+    if (turn.status === "completed" || turn.status === "failed" || turn.status === "interrupted") {
+      const answer = turn.items.filter(item => item.type === "agentMessage" && item.text?.trim()
+        && (!item.phase || item.phase === "final_answer")).at(-1)?.text;
+      const result = turn.status === "completed" ? (answer || "会话轮次已结束，未返回最终文字。")
+        : (turn.error?.message || (turn.status === "interrupted" ? "会话轮次已中断。" : "会话执行失败。"));
+      app.sessionRunnerFinish(localProjectId, { ...receipt, result, outcome: turn.status });
+    } else if (turn.status === 'inProgress' && job.localMode === 'new' && app.pipelineStopRequested(localProjectId, job.taskId)) {
+      // Only interrupt a positively matched delivery. Wait for a terminal turn before confirming the stop.
+      await rpc.request('turn/interrupt', {threadId: sessionId, turnId: turn.id});
+    }
+    return;
   }
   if (thread.status.type !== "idle") return;
   const deliveryId = randomUUID();
@@ -132,7 +141,7 @@ async function registeredWorkspaces() {
 
 const listeners = new Set<(projectId: string) => void>();
 
-/** Wake the local Web worker immediately after a committed task mutation. */
+/** Wake the local executor immediately after a committed task mutation. */
 export function notifySessionExecutor(projectId: string) {
   for (const listen of listeners) listen(projectId);
 }
@@ -158,16 +167,30 @@ export async function provisionLocalThread(app: ProjectContextApp, projectId: st
   }
 }
 
-/** One poller per Web service. SQLite reservations coordinate concurrent Web processes. */
-export function startSessionExecutor() {
+// Retry only polling, connection establishment and explicitly rejected sends. A failed
+// model turn is terminal: the agent could already have made external changes.
+function retryDelay(error: unknown, failures: number) {
+  const backoff = 3500 * 2 ** Math.min(failures - 1, 5);
+  if (!(error instanceof CodexRpcError)) return Math.min(backoff, 30_000);
+  if ([401,403].includes(error.code) || /unauthorized|invalid api key|model (?:not found|is not supported)/i.test(error.message)) return 120_000;
+  if (error.code === 429 || /rate limit|too many requests/i.test(error.message)) return Math.min(120_000, Math.max(30_000, backoff));
+  return Math.min(backoff, 60_000);
+}
+
+/** Run one poller under the storage owner lock. SQLite reservations protect task delivery. */
+export function startSessionExecutor(onUnavailable: (offline:boolean)=>void = ()=>{}) {
   let stopped = false;
   let active: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let daemon: CodexDaemon | undefined;
   let reschedule = false;
   let nextScan = 0;
+  let nextPlanScan = 0;
   let coldQueue: string[] = [];
   const hot = new Map<string, number>();
+  const retries = new Map<string, { failures: number; after: number }>();
+  let reconnectAt = 0;
+  let connectionFailures = 0;
   let lastError = "";
   const report = (error: unknown) => {
     const message = error instanceof Error ? error.message : "执行环境暂不可用";
@@ -175,10 +198,16 @@ export function startSessionExecutor() {
     lastError = message;
   };
   async function poll() {
-    if (stopped || (!hot.size && !coldQueue.length && Date.now() < nextScan)) return;
+    if (stopped || (!hot.size && !coldQueue.length && Date.now() < Math.min(nextScan,nextPlanScan))) return;
     const app = await ProjectContextApp.create({ initializeProjects: false });
     try {
       const projects = new Map(app.projects.list().map(project => [project.id, project]));
+      if(Date.now() >= nextPlanScan){
+        nextPlanScan=Date.now()+3500;
+        try {
+          for(const id of advanceNativePlans(app,report))if(!hot.has(id))hot.set(id,0);
+        } catch(error){report(error);}
+      }
       if (!coldQueue.length && Date.now() >= nextScan) {
         coldQueue = [...projects.keys()];
         nextScan = Date.now() + 60_000;
@@ -191,8 +220,34 @@ export function startSessionExecutor() {
       if (!hot.size) return;
       let workspaces: Awaited<ReturnType<typeof registeredWorkspaces>> = [];
       try { workspaces = await registeredWorkspaces(); } catch (error) { report(error); }
-      let connection: Promise<CodexDaemon> | undefined;
-      const connect = () => connection ??= daemon ? Promise.resolve(daemon) : connectCodexDaemon().then(rpc => daemon = rpc);
+      const seen = new Set<string>();
+      const attempt = async (key: string, run: (rpc: CodexDaemon) => Promise<void>) => {
+        seen.add(key);
+        const prior = retries.get(key);
+        if (Date.now() < reconnectAt || (prior && Date.now() < prior.after)) return;
+        if (!daemon) {
+          try {
+            daemon = await connectCodexDaemon();
+            connectionFailures = 0;
+            onUnavailable(false);
+          } catch (error) {
+            report(error);
+            onUnavailable(true);
+            reconnectAt = Date.now() + retryDelay(error, ++connectionFailures);
+            return;
+          }
+        }
+        try {
+          await run(daemon);
+          retries.delete(key);
+        } catch (error) {
+          report(error);
+          const failures = (prior?.failures ?? 0) + 1;
+          retries.set(key, {failures, after:Date.now() + retryDelay(error,failures)});
+          // A rejected RPC leaves the transport usable for other sessions.
+          if (!(error instanceof CodexRpcError)) { daemon.close(); daemon = undefined; }
+        }
+      };
       for (const [id, generation] of [...hot]) {
         if (stopped) break;
         const project = projects.get(id);
@@ -201,7 +256,7 @@ export function startSessionExecutor() {
           const unbound = app.localSessionProvisionList(id);
           for (const taskId of unbound) {
             if (stopped) break;
-            await provisionLocalThread(app, id, project.rootPath, taskId, await connect());
+            await attempt(id + ':new:' + taskId, rpc => provisionLocalThread(app, id, project.rootPath, taskId, rpc));
           }
           let hasWork = unbound.length > 0;
           const targets = workspaces.filter(workspace => pathKey(workspace.path) === pathKey(project.rootPath)).map(workspace => workspace.id);
@@ -210,20 +265,17 @@ export function startSessionExecutor() {
             for (const job of [...jobs.deliveries, ...jobs.pending]) {
               if (stopped) break;
               hasWork = true;
-              const rpc = await connect();
-              try { await runSessionInstruction(app, id, project.rootPath, target, job, rpc); }
-              catch (error) {
-                if (!(error instanceof CodexRpcError)) throw error;
-                report(error);
-              }
+              // Reconciliation takes precedence over a previous send's backoff.
+              const key = id + ("deliveryId" in job ? ':receipt:' + job.deliveryId : ':send:' + job.instructionId);
+              await attempt(key, rpc => runSessionInstruction(app, id, project.rootPath, target, job, rpc));
             }
           }
           if (!hasWork && hot.get(id) === generation) hot.delete(id);
         } catch (error) {
           report(error);
-          if (daemon && !(error instanceof CodexRpcError)) { daemon.close(); daemon = undefined; }
         }
       }
+      for (const key of retries.keys()) if (!seen.has(key)) retries.delete(key);
     } finally {
       if (!hot.size) { daemon?.close(); daemon = undefined; }
       app.close();

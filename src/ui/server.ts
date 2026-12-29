@@ -28,7 +28,7 @@ import { dispatchTaskSchema, localExecutionSchema, localSessionIdSchema } from "
 import { listLocalExecutionSessions, localExecutionConnectionStatus, readLocalExecutionSessionPreview, readLocalExecutionSessionStatus, validateLocalExecutionSession } from "../tasks/local-codex.js";
 import { taskSessionUrlSchema } from "../tasks/task-session-link.js";
 import { workbenchSessionUrl } from "../tasks/workbench-session.js";
-import { notifySessionExecutor, startSessionExecutor } from "../tasks/session-executor.js";
+import { signalExecutor } from "../runtime/health.js";
 import { taskWorkflowSchema } from '../tasks/task-workflow.js';
 import { SYNC_TABLES } from "../storage/sync/event-store.js";
 import { TeamService } from "../team/team-service.js";
@@ -131,14 +131,13 @@ export async function startUiServer(options: {
     throw new ProjectContextError("UI_START_FAILED", "Unable to determine the local UI port.");
   }
   expectedOrigin = `http://127.0.0.1:${address.port}`;
-  const stopSessionExecutor = startSessionExecutor();
   const launchUrl = `${expectedOrigin}/${options.monitor ? "?view=monitor" : ""}#token=${encodeURIComponent(sessionToken)}`;
   if (options.openBrowser !== false) openBrowser(launchUrl);
   return {
     url: expectedOrigin,
     launchUrl,
     port: address.port,
-    close: async () => { await stopSessionExecutor(); await indexPreviews.close(); await migrationJobs.wait(); return new Promise<void>((resolve, reject) => {
+    close: async () => { await indexPreviews.close(); await migrationJobs.wait(); return new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve());
       server.closeAllConnections();
     }); },
@@ -629,7 +628,7 @@ async function routeRequest(
           return app.dispatchTask(projectId, input);
         }, false);
       }
-      notifySessionExecutor(projectId);
+      void loadGlobalConfig().then(c=>signalExecutor(c.storageRoot,projectId)).catch(()=>{});
       return;
     }
     if (request.method === "GET" && url.pathname === "/api/tasks") {

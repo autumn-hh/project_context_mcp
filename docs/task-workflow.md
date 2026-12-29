@@ -102,13 +102,36 @@ node dist/cli.js task reopen <project-id> <task-id> --reason "补做必要的窗
 在任务流水线点「下发任务」，选择目标项目，填写要求，保留默认的「本机 · 新建会话」并提交。流水线会在项目目录中创建一个专用 Codex 会话，自动发送要求，随后把该轮的回复写回任务详情。给同一任务「补充指令」会沿用该会话。已经放进项目队列、尚未被领取的任务，可以在详情里点「在本机执行」，再保存执行环境。
 
 - **查看和使用历史会话。** 在「下发任务」中选择项目，把执行环境切换为「本机 · 选择已有会话」。列表显示该项目的在线会话和已保存的历史会话，可按标题和更新时间辨认。选中后，先看最近的用户消息和助手回复，确认要续接这段对话再点「下发任务」。原会话已卸载时，流水线会恢复这一会话；正在执行时等到空闲再投递。已绑定本机会话的任务也可以在详情里点「查看会话」，直接阅读对话。
-- **本机连接。** 流水线 Web 和 Codex 共享服务使用执行主机上的同一用户。连接不可用时，可在这台机器运行 `codex app-server daemon start`，再回到页面检查连接。使用流水线自动执行期间请保持 Web 服务运行，浏览器页面可以关闭。本机模式可独立于 CodeTerminal 使用。
+### 本机执行器与无中断升级
+
+从源码安装时，在 MCP 仓库根目录使用 Node 22 和匹配的本机依赖。首次运行 `npm run upgrade:local`，然后在 Windows 当前用户下运行 `.\scripts\install-executor.ps1`。脚本注册登录计划任务并立即启动。其他环境可由服务管理器常驻运行 `npm run executor:local`。相同存储目录使用单独的 SQLite 进程锁，只允许一个执行器领取任务。执行器会扫描此前登记的任务，保留暂停、等待和未确认投递的状态。连接 Codex 失败时，执行器会尝试启动本机 daemon，最多每分钟一次。
+
+将客户端的 stdio 命令保留为 Node，将脚本参数设置为本仓库 `scripts/stdio-bridge.mjs` 的绝对路径。首次更换入口需要重连一次。以后在同一仓库运行 `npm run upgrade:local`，隔离编译并验证协议后切换版本。代理在空闲请求边界重建握手，不自动重放未确认写入。监听器和临时缓存随旧子进程释放，必要时重新打开项目。守护进程让旧执行器停止领取，等待本轮轮询退出后启动新版本，由新执行器核对原会话回执。连续三次启动未就绪时尝试回滚。可用 `npm run rollback:local` 切回上一个健康构建。首次安装没有上一版，依赖目录、数据库、代理和守护脚本不随指针回滚。更换这些组件须单独检查兼容性或重启对应进程。
+
+通过 `project_build_info`、`task_query` 或 `task_instruction(action=status)` 查看 `executor.state`。online 表示执行器进程有心跳，degraded 表示连接 Codex 失败，draining 表示正在退出，offline 表示无有效心跳。心跳约 2.5 秒一次，超过 15 秒失效。排查时先查询原任务 ID 及指令状态，避免重复投递。
+
+- **本机连接。** 流水线 Web 和 Codex 共享服务使用执行主机上的同一用户。连接不可用时，可在这台机器运行 `codex app-server daemon start`，再回到页面检查连接。使用流水线自动执行期间请保持独立执行器运行。Web 管理服务可以关闭。本机模式可独立于 CodeTerminal 使用。
 - **在 Workbench 跟进。** 已绑定本机会话后，在任务详情的「任务指令 → 执行环境」点「在 Workbench 中打开」，再点「进入会话」查看或回复原对话。流水线按项目目录匹配正在运行的 Workbench 网页版，默认连接本机 8787 端口。自定义端口时给流水线设置与网页版一致的 `CODE_TERMINAL_ADDR`；启用 Workbench 登录认证时也需指定相同的 `CODE_TERMINAL_STATE`，并使用已获授权的 Workbench 页面。
 
 - **CodeTerminal 会话链接。** 在 CodeTerminal Web 的项目历史中复制会话链接，选择「CodeTerminal · 会话链接」并粘贴。运行流水线服务的机器需要能读取该 CodeTerminal 的项目登记并连接同一用户的 Codex daemon。流水线核对项目、工作目录和线程，待指定会话在线空闲后执行。
-- **MCP 原生会话。** 工作台调用 `task_instruction`，传入 `action=dispatch`、项目 ID、稳定的请求 ID 和至多 4000 字符的指令。通过 `action=status` 获取任务、检查点、会话和指令，通过 `action=append` 向同一任务追加指令。MCP Web 服务须保持运行，后台执行器会扫描队列并在会话空闲时投递。Agent 用原任务 ID 写入验收阶段、结论、验收证据和实际验证记录。MCP 在成功回执、验收通过、验证通过且没有未处理指令时自动完成任务。联合执行使用 `task_plan` 的 `nativeExecution=true`，按相同请求 ID 和节点重复调用以释放已满足依赖的节点。
+- **MCP 原生会话。** 工作台调用 `task_instruction`，传入 `action=route`、项目 ID、稳定的请求 ID 和至多 4000 字符的指令。通过 `action=status` 获取任务、检查点、会话和指令，通过 `action=append` 向同一任务追加指令。本机常驻执行器扫描队列并在会话空闲时投递。Web 页面可以独立关闭。Agent 用原任务 ID 写入验收阶段、结论、验收证据和实际验证记录。MCP 在成功回执、验收通过、验证通过且没有未处理指令时自动完成任务。联合执行使用 `task_plan` 的 `nativeExecution=true`，由常驻执行器从本机存储目录的 native-plans.db 恢复并推动已登记计划。使用相同请求 ID、节点和 action=status 只读查询。旧计划不会自动加入后台队列。
+- **原生任务控制。** route 可携带已有 taskId，MCP 在事务内决定追加或关联新任务。pause、resume 和 cancel 需要原生任务 ID 与稳定请求 ID。stopping 为 true 时仍在等待已识别的会话轮次结束，恢复前须等待确认。取消阻止后续投递，已产生的外部操作不会自动回滚。
 - **手动项目队列。** 选择项目队列后，代理用 `task_instruction` 的 `action=claim` 和自己的固定 `workerId` 领取，用 `action=resolve` 带上同一身份、任务和指令 ID 以及实际结果。给存量任务追发时，代理应显式提供 `taskId`。没有代理领取时，指令一直保留在队列。
 - **确认处理结果。** 已投递的会话轮次带有唯一标识，网络断开后先依据该标识查找原轮次。成功会显示该轮次的最终回复，失败或中断会保留原因。指令处理完后，任务仍沿用原有验收和完成条件。取消流水线任务会阻止后续投递；已启动的 Codex 轮次可在原会话中中断。
+
+### 原生任务交付核验
+
+执行前按本轮需求在 `expectedDeliveries` 登记结构化交付目标。原生任务在本轮内只可追加目标，自动恢复时保留。新的工程指令开始时重新登记。在验收检查点用 `changedFiles` 列出项目相对文件路径。用 `deliveries` 申报本轮产物、删除路径和完整 Git 提交。以下示例包含构建产物与删除路径。
+
+```json
+{"changedFiles":["src/main.ts","old.ts"],"deliveries":[{"kind":"artifact","path":"dist/app.exe"},{"kind":"deleted","path":"old.ts"}]}
+```
+
+提交使用 `kind=commit` 和 `revision`。MCP 对照当前项目 HEAD 核实完整哈希，检查普通文件存在、产物非空且最后修改时间位于本轮投递之后、删除路径不存在。拒绝跨目录和符号链接。每轮需重新申报产物和提交。
+
+- 启动验收在产物目标中指定 `launch=true`，产物凭据提供 `launchCommand`。命令需包含独立的项目相对路径参数，验证记录包含同名命令的通过状态和观察结果。
+- 远端验收在提交目标和凭据中同时指定 `push`，例如 `{"remote":"origin","branch":"main"}`。实际执行 `git ls-remote --heads origin refs/heads/main` 后，在验证记录中原样填写命令并将该分支输出行作为摘要。MCP 核对摘要、本地远端跟踪引用与 HEAD 一致。
+- 文件时间和 Agent 记录属于辅助证据。MCP 不会自行运行产物、连接远端或推断未登记的需求。报告不全或核验不通过时保留未完成状态，补齐后更新检查点并清空已解决的阻塞。进度查询按相同命令的最后一次验证结果统计。
 
 同机标准安装会读取 CodeTerminal Web 的 `.code-terminal/workbench-state.json` 和桌面端配置目录；使用自定义状态文件时，通过 `CODE_TERMINAL_STATE` 为流水线服务指定同一文件。CodeTerminal 部署在另一台机器时，应在那台执行主机运行这版流水线服务。链接中的主机名用于打开 CodeTerminal，本地执行器不会通过该 URL 连接远程终端。完整 SQLite 备份和本地 JSONL 导出会保存任务指令和投递记录；多机知识同步和团队任务使用各自的协议。
 

@@ -1,4 +1,5 @@
 import { z } from "zod/v4";
+import { deliveriesSchema, expectedDeliveriesSchema } from '../../tasks/delivery-evidence.js';
 import { taskWorkflowShape } from '../../tasks/task-workflow.js';
 import { memoryStatusSchema, memoryTypeSchema } from "../../memory/memory-service.js";
 import { userMemoryScopeSchema, userMemorySourceKindSchema } from "../../memory/user-memory-service.js";
@@ -21,6 +22,8 @@ const json = <T extends z.ZodType>(schema: T) => text.refine(value => {
 }, "Invalid structured JSON");
 const checkpoint = z.object({
   ...taskWorkflowShape,
+  deliveries: deliveriesSchema.optional(),
+  expectedDeliveries: expectedDeliveriesSchema.optional(),
   summary: text.optional(), completed: z.array(text), next: z.array(text), changedFiles: z.array(text),
   verification: z.array(z.object({ command: text, status: text, summary: text.optional() }).strict()),
   blockers: z.array(text), risks: z.array(text),
