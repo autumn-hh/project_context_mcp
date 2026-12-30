@@ -1,6 +1,7 @@
-import { basename, dirname, join, normalize, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import { access, copyFile, mkdir, readdir, realpath, rename, rm, rmdir, stat } from "node:fs/promises";
-import { existsSync, statSync } from "node:fs";
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, realpathSync, rmdirSync, statSync } from "node:fs";
 import Database from "better-sqlite3";
 import type { SqliteDatabase } from "../storage/database.js";
 import { openDatabase } from "../storage/database.js";
@@ -59,6 +60,57 @@ export class ProjectService {
   ) {
     this.registry = openDatabase(join(storageRoot, "registry.db"));
     migrateRegistry(this.registry);
+  }
+
+  async create(name:string, requestId:string, initializeGit=true):Promise<ProjectRecord> {
+    if (!/^[\p{L}\p{N}][\p{L}\p{N}._-]{0,79}$/u.test(name) || name.endsWith('.') ||
+        /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(name) || !/^[\w.:/-]{1,128}$/.test(requestId)) {
+      throw new ProjectContextError('INVALID_PROJECT_NAME','Invalid project name or request ID');
+    }
+    const parent=process.env.PROJECT_CONTEXT_CREATE_ROOT ??
+      (process.platform==='win32' && !process.env.PROJECT_CONTEXT_HOME ? 'D:/project' : this.allowedProjectRoots[0]);
+    if (!parent || !isAbsolute(parent) || !existsSync(parent)) {
+      throw new ProjectContextError('PROJECT_ROOT_NOT_AUTHORIZED','Configure an existing PROJECT_CONTEXT_CREATE_ROOT');
+    }
+    const base=await authorizeExistingPath(parent,this.allowedProjectRoots,'PROJECT_ROOT_NOT_AUTHORIZED','Creation root');
+    const root=join(base,name);
+    const conflict=()=>new ProjectContextError('PROJECT_CREATE_CONFLICT','Project directory or request ID already in use');
+    // Serialize creation across MCP processes. No network calls or asynchronous work under the lock.
+    return this.registry.transaction(()=>{
+      const receipt=this.registry.prepare('SELECT * FROM project_creation_receipts WHERE request_id=?').get(requestId) as
+        {project_id:string,root_path:string,git:number}|undefined;
+      if(receipt){
+        if(receipt.root_path!==root || receipt.git!==Number(initializeGit)) throw conflict();
+        const project=this.registry.prepare('SELECT * FROM projects WHERE id=?').get(receipt.project_id) as ProjectRow|undefined;
+        if(!project || project.archived_at || project.root_path!==root || !existsSync(root) || relative(realpathSync(root),root) ||
+            readProjectIdentity(this.projectDatabasePathForRoot(root))!==project.id) throw conflict();
+        return mapProject(project);
+      }
+      if(this.list(true).some(p=>!relative(root,p.rootPath)))throw conflict();
+      try { mkdirSync(root); } catch(error){
+        if((error as NodeJS.ErrnoException).code==='EEXIST')throw conflict();
+        throw new ProjectContextError('PROJECT_CREATE_FAILED','Cannot create project directory');
+      }
+      try {
+        if(initializeGit){
+          const env={...process.env};
+          for(const key of ['GIT_DIR','GIT_WORK_TREE','GIT_COMMON_DIR','GIT_INDEX_FILE','GIT_OBJECT_DIRECTORY','GIT_TEMPLATE_DIR'])delete env[key];
+          execFileSync('git',['init','--quiet'],{cwd:root,env,windowsHide:true,timeout:10000});
+          mkdirSync(join(root,'.git','info'),{recursive:true});
+          appendFileSync(join(root,'.git','info','exclude'),'\n/.project-context/\n');
+        }
+        const timestamp=nowIso();
+        const project={id:createId('prj'),name,rootPath:root,remoteUrl:null,createdAt:timestamp,updatedAt:timestamp,lastOpenedAt:timestamp,archivedAt:null};
+        this.registerProject(project);
+        this.registry.prepare('INSERT INTO project_creation_receipts(request_id,project_id,root_path,git) VALUES (?,?,?,?)')
+          .run(requestId,project.id,root,Number(initializeGit));
+        return project;
+      } catch(error){
+        // Never remove any files if initialization was interrupted or another process wrote into the directory.
+        try { rmdirSync(root); } catch {}
+        throw new ProjectContextError('PROJECT_CREATE_FAILED','Project initialization failed. Check Git and the destination directory.');
+      }
+    }).immediate();
   }
 
   async open(rootInput: string): Promise<ProjectRecord> {
@@ -120,12 +172,7 @@ export class ProjectService {
       db.close();
     }
     try {
-      this.registry.prepare(`
-        INSERT INTO projects (
-          id, name, root_path, remote_url, created_at, updated_at, last_opened_at, storage_layout
-        ) VALUES (@id, @name, @rootPath, @remoteUrl, @createdAt, @updatedAt, @lastOpenedAt, '${PROJECT_STORAGE_LAYOUT}')
-      `).run(project);
-      this.ensureProjectIdentity(project.id, project.rootPath, true);
+      this.registerProject(project);
     } catch (error) {
       this.registry.prepare("DELETE FROM projects WHERE id = ?").run(project.id);
       if (!targetExisted) {
@@ -135,6 +182,12 @@ export class ProjectService {
       throw error;
     }
     return project;
+  }
+
+  private registerProject(project:ProjectRecord){
+    this.registry.prepare(`INSERT INTO projects (id,name,root_path,remote_url,created_at,updated_at,last_opened_at,storage_layout)
+      VALUES (@id,@name,@rootPath,@remoteUrl,@createdAt,@updatedAt,@lastOpenedAt,'${PROJECT_STORAGE_LAYOUT}')`).run(project);
+    this.ensureProjectIdentity(project.id,project.rootPath,true);
   }
 
   async migrateLegacyDatabases(): Promise<ProjectDatabaseMigration[]> {

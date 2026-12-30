@@ -7,9 +7,10 @@ import {join} from 'node:path';
 import {openDatabase} from '../storage/database.js';
 import {taskDetail,type TaskRecord} from './task-service.js';
 
+import {expectedDeliveriesSchema} from './delivery-evidence.js';
 const key=z.string().regex(/^[a-zA-Z0-9_.:/-]{1,128}$/);
 export const planShape={requestId:key,nativeExecution:z.boolean().optional(),nodes:z.array(z.object({projectId:key,goal:z.string().trim().min(1).max(16000),
-  after:z.array(key).max(15)}).strict()).min(1).max(16)};
+  expectedDeliveries:expectedDeliveriesSchema.optional(),after:z.array(key).max(15)}).strict()).min(1).max(16)};
 const schema=z.object(planShape);
 const invalid=()=>{throw new ProjectContextError('INVALID_TASK_OPTIONS','请检查联合任务的项目、重复项和依赖环。');};
 const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -131,10 +132,10 @@ function advance(app:ProjectContextApp,sorted:Plan['nodes'],marker:string,source
     refs.set(projectId,{projectId,taskId:task.id,status:task.status,stage:task.checkpoint.stage,blockedBy});
   }
   if (source==='mcp:pipeline') {
-    for (const { projectId, goal } of sorted) {
+    for (const { projectId, goal, expectedDeliveries } of sorted) {
       const node = refs.get(projectId)!;
       if (node.status !== 'in_progress' || node.stage !== 'backlog' || node.blockedBy.length) continue;
-      app.dispatchTask(projectId, { taskId: node.taskId, text: goal, requestId: marker, localExecution: { mode: 'new' } });
+      app.dispatchTask(projectId, { taskId: node.taskId, text: goal, expectedDeliveries, requestId: marker, localExecution: { mode: 'new' } });
     }
   }
   return {items:[...refs.values()]};

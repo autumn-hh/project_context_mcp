@@ -54,7 +54,7 @@ function readActivity(root:string,id:string){
       Number.isSafeInteger(s.at) && s.at>0 && s.at<=s.seen && s.seen<=Date.now()) {
       const samples:Sample[]=Array.isArray(s.samples)?s.samples.slice(-12).filter((v:Sample)=>
         typeof v?.kind==='string' && Object.hasOwn(labels,v.kind) && Number.isSafeInteger(v.at) && v.at>0 && v.at<=s.seen):[{kind:s.kind,at:s.at}];
-      return {kind:s.kind as Kind,count:s.count,at:s.at,samples,fresh:Date.now()-s.seen<20000};
+      return {kind:s.kind as Kind,count:s.count,at:s.at,seen:s.seen,samples,fresh:Date.now()-s.seen<20000};
     }
   } catch { /* no recent observation */ }
 }
@@ -86,20 +86,28 @@ function timelineFor(db:SqliteDatabase|undefined,id:string,turn:TaskInstruction|
   if(timeline.length>20) timeline.splice(1,timeline.length-20);
   return {startedAt,finishedAt,timeline};
 }
+function unsettledDelivery(instructions:TaskInstruction[]){
+  return instructions.find(i=>i.status==='pending' && (i.deliveryStatus==='unknown'||i.deliveryStatus==='reserved'))?.deliveryStatus;
+}
 export function nativeProgress(root:string,task:TaskRecord,instructions:TaskInstruction[],db?:SqliteDatabase){
   const c=task.checkpoint, criteria=c.acceptance ?? [];
   const current=instructions.find(i=>i.status==='claimed' && i.deliveryStatus==='started');
   const observation=task.status==='in_progress' && current ? readActivity(root,current.id) : undefined;
   const live=observation?.fresh?observation:undefined;
-  const queued=task.status==='in_progress' && !current && instructions.some(i=>i.status==='pending' && !['unknown','reserved'].includes(i.deliveryStatus??'')) && !['paused','waiting'].includes(c.stage??'');
+  // Polls update seen even during long commands. A missing heartbeat never authorizes a resend.
+  const lastSeen=observation?.seen ?? Date.parse(current?.claimedAt ?? '');
+  const stalled=task.status==='in_progress' && c.stage!=='paused' && Date.now()-lastSeen>=120_000;
+  const unsettled=unsettledDelivery(instructions);
+  const queued=task.status==='in_progress' && !current && !unsettled && instructions.some(i=>i.status==='pending') && !['paused','waiting'].includes(c.stage??'');
   const {unresolved}=summarizeVerification(c.verification);
   const phase=task.status!=='in_progress'?task.status:c.stage==='paused'?'paused':live?
     (['test','build','check'].includes(live.kind)?'verifying':unresolved && live.kind==='files'?'repairing':'running'):
-    current?'waiting':queued?'queued':instructions[0]?.status==='failed'?'failed':c.stage==='acceptance'?'review':'waiting';
+    current||unsettled?'waiting':queued?'queued':instructions[0]?.status==='failed'?'failed':c.stage==='acceptance'?'review':'waiting';
   return {active:!!live,queued,phase,passed:criteria.filter(a=>a.status==='passed'&&a.evidence?.trim()).length,total:criteria.length,
     ...timelineFor(db,task.id,current??instructions[0],observation?.samples??[]),
     updatedAt:live?new Date(live.at).toISOString():task.updatedAt,
-    ...(live?{activity:labels[live.kind]}:current?{activity:'等待会话活动回执'}:{})};
+    ...(stalled && {stalled:true}),
+    ...(current?{activity:stalled?'超过两分钟未收到会话心跳，等待原会话恢复':live?labels[live.kind]:'等待会话活动回执'}:{})};
 }
 
 // The reservation snapshot precedes the mandatory reset. Never merge it into current acceptance.
@@ -125,6 +133,12 @@ export function executionState(task: TaskRecord & {
   const pending=instructions.some(i=>i.status==='pending');
   const view:{reviewRequired?:boolean;reviewRevision?:number;canConfirm?:boolean}={};
   if(task.stopping)return {stage:'stopping',label:'正在停止',message:'MCP 已请求中断，等待会话确认'};
+  if(status==='in_progress' && c.stage!=='paused' && !blockedBy.length){
+    if(task.progress?.stalled)return {stage:'waiting',label:'会话心跳超时',message:task.progress.activity};
+    const delivery=unsettledDelivery(instructions);
+    if(delivery==='unknown')return {stage:'waiting',label:'投递待核实',message:'未确认指令是否已启动，等待原会话回执，未重复投递'};
+    if(delivery==='reserved')return {stage:'waiting',label:'正在投递',message:'等待会话确认启动'};
+  }
   const failed=latest?.status==='failed'&&status==='in_progress'&&!blockedBy.length;
   const stage=status!=='in_progress'?status:c.stage==='paused'?'paused':
     blockedBy.length?'waiting':failed?'error':task.progress?.active || claimed?'executing':

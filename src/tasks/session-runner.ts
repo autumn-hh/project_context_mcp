@@ -13,6 +13,8 @@ export const runnerAckSchema = runnerReserveSchema.extend({
   outcome: z.enum(["started", "unknown", "retry"]), turnId: identifier.optional(),
 });
 export const runnerFinishSchema = runnerReserveSchema.extend({
+  // In-memory evidence for the application gate only. Never save commands in delivery records.
+  observedCommands: z.array(z.object({ command: z.string(), exitCode: z.int().nullable() })).optional(),
   outcome: z.enum(["completed", "failed", "interrupted"]), turnId: identifier, result: z.string().trim().min(1).transform(value => {
     const suffix = "\n\n[回执过长，完整回复保存在关联会话本轮记录中。]";
     return value.length > 131072 ? value.slice(0, 131072 - suffix.length) + suffix : value;

@@ -1,3 +1,5 @@
+import {beginEvidence,evidence,recordCommands,registerPaths} from '../tasks/native-evidence.js';
+import type {ExpectedDeliveries} from '../tasks/delivery-evidence.js';
 import { executorHealth } from '../runtime/health.js';
 import { executionState, nativeProgress, previousEvidence } from '../tasks/native-progress.js';
 import { summarizeVerification } from '../tasks/task-verification.js';
@@ -638,7 +640,7 @@ export class ProjectContextApp {
   }
 
   // Serialize retries and routing with runner completion in the same project database.
-  routePipeline(projectId: string, input: {taskId?: string | undefined, requestId: string, text: string}) {
+  routePipeline(projectId: string, input: {expectedDeliveries?: ExpectedDeliveries | undefined, taskId?: string | undefined, requestId: string, text: string}) {
     if (this.projects.get(projectId).archivedAt) throw new ProjectContextError('PROJECT_ARCHIVED', '项目已归档');
     return this.withDb(projectId, db => db.transaction(() => {
       const {taskId, requestId, text} = input;
@@ -652,7 +654,7 @@ export class ProjectContextApp {
       };
       if (args.text.length > 4000) throw new ProjectContextError('INVALID_TASK_OPTIONS','原文超出 MCP 单条限制，未投递');
       if (append && !receipt && !taskLocalExecution(db,previous!.id)) throw new ProjectContextError('TASK_UPDATE_CONFLICT','任务尚未就绪');
-      return {...dispatchTask(db,args,'mcp:pipeline'), append};
+      return {...dispatchTask(db,{...args,expectedDeliveries:input.expectedDeliveries},'mcp:pipeline'), append};
     }).immediate());
   }
 
@@ -764,8 +766,11 @@ export class ProjectContextApp {
         // Invalidate old evidence before turn/start. A delayed ACK must preserve new checkpoints.
         const { checkpoint } = getTask(db, receipt.taskId);
         const resume = db.prepare("SELECT 1 FROM task_instructions WHERE id=? AND request_id LIKE 'control:%'").get(receipt.instructionId);
-        checkpointTask(db, receipt.taskId, { stage: 'executing', verification: [], deliveries: [],
-          expectedDeliveries:resume ? checkpoint.expectedDeliveries ?? [] : [],
+        const prior=beginEvidence(db,receipt.instructionId,receipt.taskId,!!resume);
+        const targets=resume || prior.repair ? checkpoint.expectedDeliveries ?? [] : prior.targets;
+        registerPaths(db,receipt.taskId,this.projects.get(projectId).rootPath,targets);
+        checkpointTask(db, receipt.taskId, { stage: 'executing', verification: [], deliveries: [], changedFiles:[],
+          expectedDeliveries:targets,
           acceptance: (checkpoint.acceptance ?? []).map(({ criterion }) => ({ criterion, status: 'pending' })),
         }, { source: 'mcp:pipeline' });
         receipt.text += '\n\n持久任务 projectId=' + projectId + ' taskId=' + receipt.taskId +
@@ -777,6 +782,8 @@ export class ProjectContextApp {
           '证据不足时保留产物，提交 stage=acceptance、待核实项和 blockers。用户要求等待验收时将唯一剩余验收条件“等待用户验收”列为 pending，保持验收阶段。' +
           '纯追问只解释原任务，查看 task_instruction status 的 previousEvidence 或 task_history，勿重做、增加验收条件或用历史证据通过新改动。' +
           '在执行前按本轮目标用 expectedDeliveries 登记交付清单，例如 [{"kind":"artifact","path":"dist/app.exe","launch":true},{"kind":"commit","push":{"remote":"origin","branch":"main"}}]。只登记用户实际要求。' +
+          'requirement 表示必须交付的类型，请保留该项并在动手前补齐具体 source 或 artifact 路径。当前已登记目标为'+JSON.stringify(targets)+'。'+
+          '改动前用 task_checkpoint 的 expectedDeliveries 登记每个源码路径，例如 [{"kind":"source","path":"src/app.ts"}]，追加时保留已有目标。只申报实际变化，已满足时说明证据。verification.command 必须逐条照录本轮实际执行的完整命令。' +
           'changedFiles 填项目相对文件路径。交付本轮生成的产物、删除文件或提交代码时，在 deliveries 列出全部对应凭据，' +
           '例如 [{"kind":"artifact","path":"dist/app.exe"},{"kind":"deleted","path":"old.ts"},{"kind":"commit","revision":"完整 HEAD 哈希"}]。' +
           '需启动验收时产物附 launchCommand 并在 verification 记录包含该路径的实际启动命令与观察结果。要求推送时提交附同一 push，在 verification 记录 git ls-remote --heads origin refs/heads/main（替换实际远端和分支），summary 只填对应输出行。' +
@@ -796,17 +803,33 @@ export class ProjectContextApp {
         .pluck().get(input.instructionId) as string | undefined;
       const receipt = sessionRunnerFinish(db, input);
       if (id && receipt.state === 'completed' && isPipelineTask(db, id)) {
+        recordCommands(db,input.instructionId,input.observedCommands??[]);
         const task = getTask(db, id);
         const { checkpoint } = task;
         if (checkpoint.stage === 'paused' || checkpoint.stage === 'waiting' || checkpoint.blockers.length ||
             db.prepare("SELECT 1 FROM task_instructions WHERE task_id=? AND status IN ('pending','claimed')").get(id)) return receipt;
         // A requested human review is a valid handoff, not a failed turn.
         if (awaitingNativeReview(db,task)) return receipt;
+        const reject=(reason:string)=>{
+          const proof=evidence(db,input.instructionId);
+          const targets=checkpoint.expectedDeliveries??[];
+          const instruction=db.prepare('SELECT text FROM task_instructions WHERE id=?').pluck().get(input.instructionId) as string;
+          const unsafe=/push|deploy|publish|release|upload|send|delete|推送|发布|部署|上传|发送|删除|投递|上线/i;
+          if(!proof.repair && proof.commands.size && targets.length && targets.every(t=>t.kind==='source'||t.kind==='artifact'||t.kind==='requirement') &&
+             !checkpoint.deliveries?.some(t=>t.kind!=='artifact') && !unsafe.test(task.goal+' '+instruction) &&
+             !input.observedCommands?.some(item=>unsafe.test(item.command))){
+            const retry=dispatchTask(db,{taskId:id,requestId:'repair:'+input.instructionId,
+              text:'仅修复本地验收问题一次，保留现有改动，重新验证，禁止推送、部署或其他外部操作。'+reason.slice(0,1200)},'mcp:pipeline');
+            db.prepare('INSERT INTO native_instruction_evidence(instruction_id,baseline,repair) VALUES (?,?,1)')
+              .run(retry.instruction.id,JSON.stringify(proof.baseline));
+            checkpointTask(db,id,{stage:'executing',summary:'已安排一次本地整改。'+reason,blockers:[]},{source:'mcp:pipeline'});
+          }else checkpointTask(db,id,{stage:'acceptance',blockers:[reason]},{source:'mcp:pipeline'});
+        };
         const missing = completionIssues(checkpoint);
         if (!checkpoint.verification.length) missing.push('缺少实际验证记录');
         if (checkpoint.stage !== 'acceptance') missing.push('未提交验收阶段');
         if (missing.length) {
-          checkpointTask(db,id,{stage:'acceptance',blockers:['会话已结束，尚未通过验收。' + missing.join(' ')]},{source:'mcp:pipeline'});
+          reject('会话已结束，尚未通过验收。' + missing.join(' '));
         } else {
           try {
             generateTaskCandidates(db, completeTask(db, id, undefined, {
@@ -815,7 +838,7 @@ export class ProjectContextApp {
           } catch (error) {
             // Commit the terminal receipt even when a declared delivery is missing.
             if (!(error instanceof ProjectContextError) || error.code !== 'TASK_ACCEPTANCE_REQUIRED') throw error;
-            checkpointTask(db,id,{blockers:['交付核验未通过，' + error.message]}, {source:'mcp:pipeline'});
+            reject('交付核验未通过，' + error.message);
           }
         }
       }
@@ -824,7 +847,12 @@ export class ProjectContextApp {
   }
 
   checkpoint(projectId: string, taskId: string, checkpoint: TaskCheckpointPatch, options: Parameters<typeof checkpointTask>[3] = {}): TaskRecord {
-    return this.withDb(projectId, (db) => checkpointTask(db, taskId, checkpoint, options));
+    return this.withDb(projectId, db => db.transaction(()=>{
+      const task=checkpointTask(db,taskId,checkpoint,options);
+      if(checkpoint.expectedDeliveries?.length && isPipelineTask(db,taskId))
+        registerPaths(db,taskId,this.projects.get(projectId).rootPath,task.checkpoint.expectedDeliveries??[]);
+      return task;
+    }).immediate());
   }
 
   completeTask(projectId: string, taskId: string, checkpoint?: TaskCheckpointPatch, options: Parameters<typeof completeTask>[3] = {}): TaskRecord {

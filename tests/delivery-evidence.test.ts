@@ -3,11 +3,44 @@ import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { deliveryIssue, expectedDeliveriesSchema } from '../src/tasks/delivery-evidence.js';
+import { captureSourceBaseline, deliveryIssue, expectedDeliveriesSchema } from '../src/tasks/delivery-evidence.js';
 
 let root:string;
 beforeEach(async()=>{ root=await mkdtemp(join(tmpdir(),'delivery-evidence-')); });
 afterEach(async()=>{await rm(root,{recursive:true,force:true});});
+
+it('compares source contents against the actual working copy, including pre-existing edits',async()=>{
+  const file = join(root,'a.js');
+  await writeFile(file,'x=1');
+  const expected = expectedDeliveriesSchema.parse([{kind:'source',path:'a.js'}]);
+  const sourceBaseline = captureSourceBaseline(root,['a.js']);
+  const run = () => deliveryIssue(root,['a.js'],[],{expected,sourceBaseline});
+  expect(deliveryIssue(root,[],[],{expected,sourceBaseline})).toContain('缺少计划变更');
+  expect(deliveryIssue(root,['a.js'],[],{expected})).toContain('缺少变更前基线');
+  expect(deliveryIssue(root,['a.js'])).toContain('缺少变更前基线');
+  expect(run()).toContain('内容未变化');
+  await utimes(file,1,1);
+  expect(run()).toContain('内容未变化');
+  await writeFile(file,'x=2');
+  await utimes(file,1,1);
+  expect(run()).toBeUndefined();
+  await writeFile(file,'x=1');
+  expect(run()).toContain('内容未变化');
+});
+
+it('distinguishes new files, genuine deletions and paths never registered',async()=>{
+  await writeFile(join(root,'old.ts'),'old');
+  const sourceBaseline = captureSourceBaseline(root,['old.ts','new.ts','missing.ts']);
+  await rm(join(root,'old.ts'));
+  await writeFile(join(root,'new.ts'),'new');
+  const deleted = (path:string) => ({kind:'deleted' as const,path});
+  expect(deliveryIssue(root,['old.ts','new.ts'],[deleted('old.ts')],{sourceBaseline})).toBeUndefined();
+  expect(deliveryIssue(root,['old.ts'],[deleted('old.ts')],{sourceBaseline,expected:[{kind:'source',path:'old.ts'}]})).toContain('缺少计划变更');
+  expect(deliveryIssue(root,[],[deleted('missing.ts')],{sourceBaseline})).toContain('已不存在');
+  expect(deliveryIssue(root,['new.ts'],[],{sourceBaseline:{}})).toContain('基线');
+  expect(() => captureSourceBaseline(root,['../outside'])).toThrow();
+  expect(() => captureSourceBaseline(root,['.git/config'])).toThrow();
+});
 
 it('blocks a missing goal and stale artifact before checking the latest matching launch observation',async()=>{
   const path='app demo.exe';

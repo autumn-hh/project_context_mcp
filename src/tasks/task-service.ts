@@ -1,3 +1,4 @@
+import {commandDigest,evidence} from './native-evidence.js';
 import { deliveriesSchema, deliveryIssue, expectedDeliveriesSchema, type ExpectedDeliveries, type DeliveryEvidence } from './delivery-evidence.js';
 import type { SqliteDatabase } from "../storage/database.js";
 import { createId, nowIso } from "../shared/ids.js";
@@ -206,14 +207,17 @@ export function completeTask(
     const issues = completionIssues(finalCheckpoint);
     if (native) {
       if (finalCheckpoint.stage !== 'acceptance' || !finalCheckpoint.verification.length) issues.push('原生任务需要验收阶段和实际验证记录');
-      const outcome = db.prepare(`SELECT d.state FROM task_session_deliveries d JOIN task_instructions i ON i.id=d.instruction_id
-        WHERE i.task_id=? ORDER BY d.sequence DESC LIMIT 1`).pluck().get(taskId);
-      if (outcome !== 'completed') issues.push('尚未收到原生会话成功回执');
-      if (!issues.length) {
+      const outcome = db.prepare(`SELECT d.state,d.instruction_id FROM task_session_deliveries d JOIN task_instructions i ON i.id=d.instruction_id
+        WHERE i.task_id=? ORDER BY d.sequence DESC LIMIT 1`).get(taskId) as {state:string,instruction_id:string}|undefined;
+      if (outcome?.state !== 'completed') issues.push('尚未收到原生会话成功回执');
+      if (!issues.length && outcome) {
+        const proof=evidence(db,outcome.instruction_id);
+        if(summarizeVerification(finalCheckpoint.verification).current.some(v=>!proof.commands.has(commandDigest(v.command))))
+          issues.push('验证命令缺少本轮成功执行回执');
         const reservedAt = db.prepare("SELECT recorded_at FROM task_events WHERE task_id=? AND source='terminal:reserved' ORDER BY sequence DESC LIMIT 1").pluck().get(taskId) as string | undefined;
         const issue = options.projectRoot ? deliveryIssue(options.projectRoot,finalCheckpoint.changedFiles,finalCheckpoint.deliveries,{
           expected:[...(current.checkpoint.expectedDeliveries ?? []),...(checkpoint?.expectedDeliveries ?? [])],
-          verification:finalCheckpoint.verification, reservedAt:reservedAt ?? '',
+          sourceBaseline:proof.baseline, verification:finalCheckpoint.verification, reservedAt:reservedAt ?? '',
         }) : '缺少原生项目根目录';
         if (issue) issues.push(issue);
       }

@@ -35,6 +35,8 @@
 
 工作台的调用监测可查看检索阶段耗时、按预算来源统计的截断和任务关联情况。日常检索建议使用 `project_context` 的 compact 格式并省略固定预算，按返回建议补查。任务关联与采样范围见[工具指南](docs/mcp-tool-guide.md)。
 
+新建独立工程时，调用 `project_open` 并传入 `{"mode":"create","name":"clock-demo","requestId":"wb:demo:1","initializeGit":true}`，使用返回的 `id` 下发 `task_instruction`。创建模式不接收 `root`。可用 `PROJECT_CONTEXT_CREATE_ROOT` 指定允许范围内已存在的父目录。Windows 使用本机配置时默认为 `D:\project`，其他环境或设置了 `PROJECT_CONTEXT_HOME` 时默认取第一个允许根目录。Git 默认启用。重试应沿用原请求编号和参数，已有同名目录不会被覆盖或接管。
+
 重复打开项目可用 `project_open` 的 `auto` 模式。大仓库有可靠基线时可用 `fast` 后台刷新，首次托管检索会等待同步。任务列表的 `activity` 可帮助判断排队和投递进度。详见[工具指南](docs/mcp-tool-guide.md)、[刷新策略](docs/index-readiness.md)和[异常路径与耗时](docs/index-validity.md)。
 
 ## 索引升级与空间回收

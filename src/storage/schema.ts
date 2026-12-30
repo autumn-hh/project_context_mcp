@@ -1,7 +1,7 @@
 import type { SqliteDatabase } from "./database.js";
 
-export const REGISTRY_SCHEMA_VERSION = 3;
-export const PROJECT_SCHEMA_VERSION = 15;
+export const REGISTRY_SCHEMA_VERSION = 4;
+export const PROJECT_SCHEMA_VERSION = 16;
 
 export function migrateRegistry(db: SqliteDatabase): void {
   migrate(db, "projects", [{ version: 1, sql: `
@@ -40,6 +40,11 @@ export function migrateRegistry(db: SqliteDatabase): void {
       ON user_memories(scope_level, project_id, scope_ref, status);
   ` }, { version: 3, sql: `
     ALTER TABLE projects ADD COLUMN storage_layout TEXT;
+  ` }, { version: 4, sql: `
+    CREATE TABLE project_creation_receipts (
+      request_id TEXT PRIMARY KEY, project_id TEXT NOT NULL UNIQUE,
+      root_path TEXT NOT NULL, git INTEGER NOT NULL
+    );
   ` }]);
 }
 
@@ -396,6 +401,13 @@ export function migrateProject(db: SqliteDatabase): void {
       payload_hash TEXT NOT NULL,
       memory_id TEXT NOT NULL UNIQUE REFERENCES memories(id),
       PRIMARY KEY (source_kind, event_id)
+    );
+    ` },
+    { version: 16, sql: `
+    CREATE TABLE native_instruction_evidence (
+      instruction_id TEXT PRIMARY KEY REFERENCES task_instructions(id) ON DELETE CASCADE,
+      targets TEXT NOT NULL DEFAULT '[]', baseline TEXT NOT NULL DEFAULT '{}', commands TEXT NOT NULL DEFAULT '[]',
+      repair INTEGER NOT NULL DEFAULT 0
     );
     ` },
   ]);

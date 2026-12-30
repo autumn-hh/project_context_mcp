@@ -37,6 +37,42 @@ it('counts only recently observed turns, isolates instructions and hides command
   } finally {vi.useRealTimers();rmSync(root,{recursive:true,force:true});}
 });
 
+it('detects missing heartbeats without confusing long commands or follow-ups with lost turns',()=>{
+  const root=mkdtempSync(join(tmpdir(),'progress-'));
+  vi.useFakeTimers();
+  try {
+    const task={status:'in_progress',checkpoint:{stage:'executing',verification:[]}} as unknown as TaskRecord;
+    const current={id:'a',status:'claimed',deliveryStatus:'started',claimedAt:new Date().toISOString()} as TaskInstruction;
+    const pending={id:'b',status:'pending'} as TaskInstruction;
+    const read=()=>{
+      const instructions=[pending,current];
+      const progress=nativeProgress(root,task,instructions);
+      return executionState({...task,instructions,progress,revision:1,verificationSummary:{total:0,unresolved:0}},'online');
+    };
+    vi.advanceTimersByTime(120000);
+    expect(read()).toMatchObject({stage:'waiting',label:'会话心跳超时'});
+    const heartbeat=()=>observeActivity(root,'a',[{type:'commandExecution'}]);
+    heartbeat();
+    vi.advanceTimersByTime(150000);
+    heartbeat();
+    expect(read()).toMatchObject({stage:'executing',label:'执行中'});
+    vi.advanceTimersByTime(21000);
+    expect(read()).toMatchObject({stage:'executing',label:'等待会话回执'});
+    vi.advanceTimersByTime(99000);
+    expect(read()).toMatchObject({stage:'waiting',label:'会话心跳超时'});
+    heartbeat();
+    expect(read().stage).toBe('executing');
+    current.status='pending';
+    current.deliveryStatus='unknown';
+    expect(nativeProgress(root,task,[pending,current]).queued).toBe(false);
+    expect(read()).toMatchObject({stage:'waiting',label:'投递待核实'});
+    current.deliveryStatus='reserved';
+    expect(read().label).toBe('正在投递');
+    current.deliveryStatus='retry';
+    expect(read().stage).toBe('queued');
+  } finally {vi.useRealTimers();rmSync(root,{recursive:true,force:true});}
+});
+
 it('keeps only distinct milestones from this claim through receipt',()=>{
   const db=new Database(':memory:');
   try {

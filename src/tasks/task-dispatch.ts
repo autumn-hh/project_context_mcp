@@ -20,8 +20,10 @@ export interface LocalExecutionBinding {
   provisioning: boolean;
 }
 
+import { expectedDeliveriesSchema } from './delivery-evidence.js';
 export const dispatchTaskSchema = z.object({
   taskId: identifier.optional(), text: message, requestId: identifier, sessionUrl: taskSessionUrlSchema.optional(),
+  expectedDeliveries: expectedDeliveriesSchema.optional(),
   localExecution: localExecutionSchema.optional(),
   expectedRevision: z.number().int().nonnegative().optional(),
 }).strict();
@@ -84,14 +86,15 @@ function checkedDispatch(input: z.input<typeof dispatchTaskSchema>) {
   return value;
 }
 
-function dispatchReceipt(db: SqliteDatabase, { taskId, requestId, text, sessionUrl, localExecution }: z.output<typeof dispatchTaskSchema>) {
+function dispatchReceipt(db: SqliteDatabase, { taskId, requestId, text, sessionUrl, localExecution, expectedDeliveries }: z.output<typeof dispatchTaskSchema>) {
   const existing = db.prepare(`SELECT i.id, i.task_id AS taskId, i.kind, i.text, i.request_session_url AS requestedSession,
     r.mode, r.session_id AS requestedLocalId FROM task_instructions i LEFT JOIN task_instruction_local_requests r ON r.instruction_id = i.id
     WHERE i.request_id = ?`).get(requestId) as Pick<TaskInstruction, "id" | "taskId" | "kind" | "text"> &
       { requestedSession: string | null; mode: string | null; requestedLocalId: string | null } | undefined;
   if (!existing) return null;
   const localId = localExecution?.mode === "existing" ? localExecution.sessionId : null;
-  if (existing.kind !== (taskId === undefined ? "task" : "followup") || existing.text !== text ||
+  const targets = db.prepare("SELECT targets FROM native_instruction_evidence WHERE instruction_id=?").pluck().get(existing.id);
+  if ((targets ?? '[]') !== JSON.stringify(expectedDeliveries ?? []) || existing.kind !== (taskId === undefined ? "task" : "followup") || existing.text !== text ||
       existing.requestedSession !== (sessionUrl ?? null) || existing.mode !== (localExecution?.mode ?? null) ||
       existing.requestedLocalId !== localId || (taskId !== undefined && taskId !== existing.taskId)) {
     throw new ProjectContextError("TASK_REQUEST_CONFLICT", "该请求编号已用于另一项下发内容。");
@@ -125,6 +128,8 @@ export function dispatchTask(db: SqliteDatabase, input: z.input<typeof dispatchT
     const id = createId("instruction");
     db.prepare(`INSERT INTO task_instructions (id, task_id, request_id, request_session_url, kind, text, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`).run(id, task.id, requestId, sessionUrl ?? null, kind, text, nowIso());
+    if (validated.expectedDeliveries?.length) db.prepare('INSERT INTO native_instruction_evidence(instruction_id,targets) VALUES (?,?)')
+      .run(id,JSON.stringify(validated.expectedDeliveries));
     if (localExecution) db.prepare("INSERT INTO task_instruction_local_requests(instruction_id, mode, session_id) VALUES (?, ?, ?)")
       .run(id, localExecution.mode, localExecution.mode === "existing" ? localExecution.sessionId : null);
     // The creation event already advances the revision for a new task in this transaction.

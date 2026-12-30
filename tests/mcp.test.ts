@@ -57,6 +57,30 @@ describe("Project Context MCP", () => {
     await rm(tempRoot, { recursive: true, force: true });
   });
 
+  it('creates Git projects once and refuses collisions, changed requests and invalid paths',async()=>{
+    const server=createMcpServer(),client=new Client({name:'create',version:'1'});
+    const [a,b]=InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(b),client.connect(a)]);
+    const params={mode:'create',name:'demo',requestId:'wb:demo:1'};
+    const open=async(args:Record<string,unknown>)=>object(await call(client,'project_open',args));
+    try {
+      const first=await open(params);
+      const root=join(tempRoot,'demo');
+      expect(first.rootPath).toBe(root);
+      expect((await execFileAsync('git',['status','--porcelain'],{cwd:root})).stdout).toBe('');
+      await writeFile(join(root,'test.txt'),'user work');
+      expect((await open(params)).id).toBe(first.id);
+      expect((await open({root})).id).toBe(first.id);
+      for(const args of [{name:'other'},{initializeGit:false},{root},{requestId:'other'},
+        ...['project','../external','NUL.txt','a/b','a:b','example.'].map(name=>({name,requestId:'bad'}))]){
+        expect((await client.callTool({name:'project_open',arguments:{...params,...args}})).isError).toBe(true);
+      }
+      expect(await readFile(join(root,'test.txt'),'utf8')).toBe('user work');
+      const plain=await open({...params,name:'plain',requestId:'plain',initializeGit:false});
+      await expect(readFile(join(String(plain.rootPath),'.git','HEAD'))).rejects.toMatchObject({code:'ENOENT'});
+    }finally{await client.close();await server.close();}
+  });
+
   it('reports local tool calls through the authenticated monitor without exposing arguments', async () => {
     const server = createMcpServer();
     const client = new Client({ name: 'monitor-test', version: '1' });
@@ -595,7 +619,7 @@ describe("Project Context MCP", () => {
       await call(client,'task_checkpoint',{projectId,taskId,stage:'acceptance',summary:'ready',acceptance,
         verification:[{command:'test',status:'passed'}],expectedDeliveries:[{kind:'artifact',path:'review.txt'}],deliveries:[{kind:'artifact',path:'review.txt'}]});
       const prior=app.taskDetail(projectId,taskId).revision;
-      app.sessionRunnerFinish(projectId,{...target,outcome:'completed',turnId:'review',result:'ready'});
+      app.sessionRunnerFinish(projectId,{...target,observedCommands:[{command:'test',exitCode:0}],outcome:'completed',turnId:'review',result:'ready'});
       const status=object(await call(client,'task_instruction',{projectId,taskId,action:'status'}));
       expect(status.awaitingUser).toBe(true);
       const expectedRevision=status.revision;
@@ -727,7 +751,7 @@ describe("Project Context MCP", () => {
         {kind:'artifact',path:'build.zip'},{kind:'commit',revision},{kind:'deleted',path:'old.txt'}]};
       await call(client,'task_checkpoint',delivery);
       expect(await invoke({action:'status',taskId:upstream})).toMatchObject({verificationSummary:{total:1,unresolved:0}});
-      app.sessionRunnerFinish(projectId,finish);
+      app.sessionRunnerFinish(projectId,{...finish,observedCommands:[{command:'test',exitCode:0}]});
       expect(app.task(projectId,upstream).checkpoint.blockers[0]).toContain('build.zip');
       expect((await graph())[1]).toMatchObject({blockedBy:[projectId]});
       expect(app.localSessionProvisionList(downstream)).toEqual([]);
@@ -736,18 +760,22 @@ describe("Project Context MCP", () => {
       await writeFile(join(projectRoot,'build.zip'),'test fixture');
       expect(()=>app.completeTask(projectId,upstream,{blockers:[],deliveries:[{kind:'commit',revision:'0'.repeat(40)}]})).toThrow('HEAD');
       for(const path of ['../project/README.md','missing.txt','docs']) {
-        expect(()=>app.completeTask(projectId,upstream,{blockers:[],changedFiles:[path]})).toThrow('变更文件');
+        expect(()=>app.completeTask(projectId,upstream,{blockers:[],deliveries:[],changedFiles:[path]})).toThrow('变更文件');
       }
       expect(()=>app.completeTask(projectId,upstream,{blockers:[],deliveries:[{kind:'deleted',path:'README.md'}]})).toThrow('删除结果');
       await invoke({action:'append',taskId:upstream,requestId:'fixed',text:'verify artifact'});
       const fixed=start(upstream,session,'verified');
       expect(app.task(projectId,upstream).checkpoint.deliveries).toEqual([]);
-      await call(client,'task_checkpoint',{projectId,taskId:upstream,expectedDeliveries:[{kind:'artifact',path:'build.zip'}]});
+      await writeFile(join(projectRoot,'old.txt'),'old');
+      await call(client,'task_checkpoint',{projectId,taskId:upstream,expectedDeliveries:[{kind:'artifact',path:'build.zip'},
+        {kind:'source',path:'README.md'},{kind:'deleted',path:'old.txt'}]});
+      await writeFile(join(projectRoot,'README.md'),'real change');
+      await (await import('node:fs/promises')).unlink(join(projectRoot,'old.txt'));
       expect(()=>app.checkpoint(projectId,upstream,{expectedDeliveries:[]})).toThrow('交付目标');
       await writeFile(join(projectRoot,'build.zip'),'rebuilt test fixture');
       pass(upstream);
       await call(client,'task_checkpoint',{...delivery,blockers:[]});
-      app.sessionRunnerFinish(projectId,fixed);
+      app.sessionRunnerFinish(projectId,{...fixed,observedCommands:[{command:'test',exitCode:0}]});
       expect(await graph()).toMatchObject([{status:'completed'},{blockedBy:[]}]);
       expect(app.localSessionProvisionList(downstream)).toEqual([nodes[1]!.taskId]);
     } finally {

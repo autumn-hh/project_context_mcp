@@ -15,6 +15,7 @@ type Rpc = CodexRpc;
 const projectsSchema = z.object({ projects: z.array(z.object({ id: z.uuid(), path: z.string() })) });
 const threadSchema = z.object({ thread: z.object({ id: z.string(), cwd: z.string(), status: z.object({ type: z.string() }) }) });
 const itemSchema = z.object({
+  status: z.string().nullish().catch(null), exitCode: z.int().nullish().catch(null),
   type: z.string(), command: z.string().nullish().catch(undefined), text: z.string().optional(), phase: z.string().nullable().optional(),
   clientId: z.string().nullable().optional(), content: z.unknown().optional(),
 });
@@ -93,7 +94,13 @@ export async function runSessionInstruction(app: ProjectContextApp, localProject
         && (!item.phase || item.phase === "final_answer")).at(-1)?.text;
       const result = turn.status === "completed" ? (answer || "会话轮次已结束，未返回最终文字。")
         : (turn.error?.message || (turn.status === "interrupted" ? "会话轮次已中断。" : "会话执行失败。"));
-      app.sessionRunnerFinish(localProjectId, { ...receipt, result, outcome: turn.status });
+      // Preserve order, including failed retries, without copying output or unrelated turns.
+      const observedCommands = dedicated && turn.status === 'completed' ? turn.items.flatMap(item => {
+        if (item.type !== 'commandExecution' || !item.command?.trim()) return [];
+        const exitCode = item.status === 'completed' ? item.exitCode ?? null : item.exitCode || null;
+        return [{ command: item.command, exitCode }];
+      }) : undefined;
+      app.sessionRunnerFinish(localProjectId, { ...receipt, result, outcome: turn.status, ...(observedCommands && { observedCommands }) });
     } else if (turn.status === 'inProgress' && job.localMode === 'new' && app.pipelineStopRequested(localProjectId, job.taskId)) {
       // Only interrupt a positively matched delivery. Wait for a terminal turn before confirming the stop.
       await rpc.request('turn/interrupt', {threadId: sessionId, turnId: turn.id});

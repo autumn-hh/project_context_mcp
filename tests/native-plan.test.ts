@@ -28,7 +28,7 @@ function finish(taskId:string){
   expect(app.sessionRunnerReserve(a,args).granted).toBe(true);
   app.sessionRunnerAck(a,{...args,turnId:'turn',outcome:'started'});
   app.checkpoint(a,taskId,{stage:'acceptance',summary:'verified',acceptance:[{criterion:'ok',evidence:'fixture',status:'passed'}],verification:[{command:'test',status:'passed'}]});
-  app.sessionRunnerFinish(a,{...args,turnId:'turn',result:'verified',outcome:'completed'});
+  app.sessionRunnerFinish(a,{...args,observedCommands:[{command:'test',exitCode:0}],turnId:'turn',result:'verified',outcome:'completed'});
   expect(app.task(a,taskId).status).toBe('completed');
 }
 

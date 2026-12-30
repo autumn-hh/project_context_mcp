@@ -173,6 +173,21 @@ it('reconciles a lost native acknowledgement after a daemon restart without rese
   expect(listTaskInstructions(db,taskId)[0]).toMatchObject({status:'done',result:'verified'});
 });
 
+it('passes only command outcomes from the matched native turn to the acceptance gate', async () => {
+  const finish=vi.fn();
+  const app={sessionRunnerFinish:finish} as unknown as ProjectContextApp;
+  const job={taskId:'t',instructionId:'i',sessionId:session,deliveryId:'d',state:'started' as const,
+    localMode:'new' as const,turnId:'mine',updatedAt:new Date().toISOString()};
+  const item={type:'commandExecution',command:'npm test',exitCode:0,status:'completed',aggregatedOutput:'private'};
+  const request=async(method:string)=>method==='thread/read' ? {thread:{id:session,cwd:root,status:{type:'idle'}}} : {
+    nextCursor:null,data:[{id:'other',status:'completed',items:[item]},
+      {id:'mine',status:'completed',items:[item,{...item,status:'failed',exitCode:1},
+        {...item,status:'inProgress'},{...item,exitCode:null},{...item,type:'agentMessage'}]}]};
+  await runSessionInstruction(app,'local',root,LOCAL_EXECUTION_PROJECT_ID,job,{request});
+  expect(finish.mock.calls[0]?.[1].observedCommands).toEqual([0,1,null,null].map(exitCode=>({command:'npm test',exitCode})));
+  expect(JSON.stringify(finish.mock.calls)).not.toContain('private');
+});
+
 it('never replaces or replays an uncertain delivery when the dedicated history is missing or mismatched', async () => {
   const app = {localSessionProvisionRetryEmpty:vi.fn(),sessionRunnerAck:vi.fn()} as unknown as ProjectContextApp;
   const job = {taskId:'t',instructionId:'i',sessionId:session,deliveryId:'lost',state:'unknown' as const,

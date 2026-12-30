@@ -183,16 +183,19 @@ export function createMcpServer({ legacyTools = false, development = false, dail
   });
 
   register("project_open", {
-    description: "Open and track a repository. Default auto indexes in the background even on first open. Partial live results have limited coverage. Use fresh to wait for synchronization or verify to check file contents. fast needs a clean baseline for background refresh.",
+    description: "Open an existing root or use create with name and stable requestId for a new project under the configured parent. Default auto indexes in the background even on first open. Partial live results have limited coverage. Use fresh to wait for synchronization or verify to check file contents. fast needs a clean baseline for background refresh.",
     outputSchema,
-    inputSchema: { root: z.string().min(1), mode: z.enum(['fresh','auto','fast','verify']).default('auto') },
+    inputSchema: { root:z.string().min(1).optional(), mode:z.enum(['fresh','auto','fast','verify','create']).default('auto'),
+      name:z.string().min(1).max(80).optional(), requestId:z.string().min(1).max(128).optional(), initializeGit:z.boolean().optional() },
     annotations: { idempotentHint: true },
-  }, ({ root, mode }, extra) => withApp(async (app) => {
-    const project = await app.openProject(root);
+  }, ({ root, mode, name, requestId, initializeGit }, extra) => withApp(async (app) => {
+    if(mode==='create' ? root!==undefined || !name || !requestId : !root || name!==undefined || requestId!==undefined || initializeGit!==undefined)
+      throw new ProjectContextError('INVALID_PROJECT_OPTIONS','Use root for open, or name and requestId for create');
+    const project = mode==='create' ? await app.projects.create(name!,requestId!,initializeGit) : await app.openProject(root!);
     recordOpenedProject(project.id);
     markStage('open');
     try {
-      const preparation = await app.prepareProject(project.id, mode, {
+      const preparation = await app.prepareProject(project.id, mode==='create'?'auto':mode, {
         signal: extra.signal,
         ...((extra._meta?.progressToken !== undefined) ? {
           onProgress: (progress) => extra.sendNotification({
@@ -716,21 +719,22 @@ export function createMcpServer({ legacyTools = false, development = false, dail
     outputSchema, inputSchema: {
       action: z.enum(["route", "pause", "resume", "cancel", "dispatch", "status", "append", "list", "claim", "resolve"]), projectId: z.string().min(1), ...claimTaskInstructionSchema.partial().shape,
       text:dispatchTaskSchema.shape.text.optional(),requestId:dispatchTaskSchema.shape.requestId.optional(),
+      expectedDeliveries: dispatchTaskSchema.shape.expectedDeliveries,
       expectedRevision: dispatchTaskSchema.shape.expectedRevision.describe("For append, reject changes since this task revision."),
       result: resolveTaskInstructionSchema.shape.result.optional(),
     },
   }, ({ action, projectId, ...input }) => withApp(app => action === 'route'
-    ? app.routePipeline(projectId,dispatchTaskSchema.pick({taskId:true,text:true,requestId:true}).parse(input))
+    ? app.routePipeline(projectId,dispatchTaskSchema.pick({taskId:true,text:true,requestId:true,expectedDeliveries:true}).parse(input))
     : action === 'pause' || action === 'resume' || action === 'cancel'
     ? app.controlPipeline(projectId,dispatchTaskSchema.shape.taskId.unwrap().parse(input.taskId),action,dispatchTaskSchema.shape.requestId.parse(input.requestId))
     : action === 'dispatch'
-    ? app.dispatchTask(projectId, { ...dispatchTaskSchema.pick({text:true,requestId:true}).parse(input), localExecution:{mode:'new'} }, 'mcp:pipeline')
+    ? app.dispatchTask(projectId, { ...dispatchTaskSchema.pick({text:true,requestId:true,expectedDeliveries:true}).parse(input), localExecution:{mode:'new'} }, 'mcp:pipeline')
     : action === 'status'
     ? app.taskDetail(projectId,claimTaskInstructionSchema.pick({taskId:true}).required().parse(input).taskId)
     : action === 'list'
     ? app.listTaskInstructions(projectId,claimTaskInstructionSchema.pick({taskId:true}).required().parse(input).taskId)
     : action === 'append'
-    ? app.dispatchTask(projectId,dispatchTaskSchema.pick({taskId:true,text:true,requestId:true,expectedRevision:true}).required({taskId:true}).parse(input))
+    ? app.dispatchTask(projectId,dispatchTaskSchema.pick({taskId:true,text:true,requestId:true,expectedDeliveries:true,expectedRevision:true}).required({taskId:true}).parse(input))
     : action === "claim"
     ? app.claimTaskInstruction(projectId, claimTaskInstructionSchema.parse(input))
     : app.resolveTaskInstruction(projectId, resolveTaskInstructionSchema.parse(input))));
