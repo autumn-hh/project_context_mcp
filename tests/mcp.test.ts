@@ -54,7 +54,7 @@ describe("Project Context MCP", () => {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
-    await rm(tempRoot, { recursive: true, force: true });
+    await rm(tempRoot, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
   });
 
   it('creates Git projects once and refuses collisions, changed requests and invalid paths',async()=>{

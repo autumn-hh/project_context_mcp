@@ -3,7 +3,7 @@ import { analyzeQuery } from "./query-analyzer.js";
 import { apiTrace } from "./api-trace.js";
 import { fileFacets } from "./file-facets.js";
 import { projectTerms, type TermChunk } from "./project-terms.js";
-import { searchProject, type SearchHit } from "./search-service.js";
+import { copyPathMatcher, searchProject, type SearchHit } from "./search-service.js";
 import type { SearchRankingSettings } from "./search-ranking.js";
 
 // Follow a literal tool registration to the handler actually called by its callback.
@@ -98,6 +98,7 @@ export function rankFiles(db: SqliteDatabase, query: string, original: SearchHit
     collect(searchProject(db, expanded, Math.max(32, limit * 2), ranking, { excludeTaskSummaries: true }), 0.72);
   }
   const target = normalize(query.trim());
+  const copy = copyPathMatcher(query);
   const explicitPaths = new Set(analysis.terms.filter(term => /\.[a-z0-9]+$/i.test(term)).map(normalize));
   const implementations = new Map<string, SearchHit>();
   if (!docRequest && !testRequest && !explicitPaths.size) {
@@ -122,8 +123,12 @@ export function rankFiles(db: SqliteDatabase, query: string, original: SearchHit
     const exact = explicitPaths.size ? " OR lower(path) IN (" + [...explicitPaths].map(() => "?").join(",") + ")" : "";
     const spread = buckets.length ? "row_number() OVER (PARTITION BY CASE " + buckets.map((_, i) =>
       "WHEN instr(lower(path), ?) > 0 THEN " + i).join(" ") + " ELSE -1 END ORDER BY length(path), path), " : "";
+    // Keep short runtime paths from filling the SQL limit before rank() sees source files.
+    const copies = ["output", "backup", "backups"].filter(dir => copy(dir + "/"))
+      .map(dir => "path LIKE '" + dir + "/%'");
+    const copyOrder = copies.length ? "(" + copies.join(" OR ") + "), " : "";
     const paths = db.prepare("SELECT path FROM sources WHERE " + conditions +
-      " ORDER BY CASE WHEN lower(path) = ?" + exact + " THEN 0 WHEN substr(lower(path), -length(?) - 1) = '/' || ? THEN 1 ELSE 2 END, " + spread + "length(path), path LIMIT ?"
+      " ORDER BY CASE WHEN lower(path) = ?" + exact + " THEN 0 WHEN substr(lower(path), -length(?) - 1) = '/' || ? THEN 1 ELSE 2 END, " + copyOrder + spread + "length(path), path LIMIT ?"
     ).all(...needles, target, ...explicitPaths, target, target, ...buckets, Math.max(60, limit * 4)) as { path: string }[];
     for (const { path } of paths) if (!groups.has(path)) groups.set(path, new Map());
   }
@@ -250,7 +255,15 @@ export function rankFiles(db: SqliteDatabase, query: string, original: SearchHit
     }
     row.reasons.unshift(...reasons);
   }
-  if (traces.size) candidates.sort(compare);
+  // Apply after trace/path boosts, before coverage picks its representatives.
+  let reordered = traces.size > 0;
+  for (const row of candidates) {
+    if (!copy(row.path)) continue;
+    reordered = true;
+    row.score *= 0.35;
+    row.reasons.push("输出或备份目录降权");
+  }
+  if (reordered) candidates.sort(compare);
   if (coverage.size) {
     // Promote one representative per requested area. Keep descending scores for
     // context assembly, which merges files with memories and sorts again.

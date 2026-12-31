@@ -41,6 +41,24 @@ it('rechecks coverage under the lease when another window wins the acquisition r
   expect(db.prepare("SELECT count(*) FROM metadata WHERE key='index_lease'").pluck().get()).toBe(0);
 });
 
+it('reuses only an identical successful watch batch newer than the last event', async () => {
+  await app.index(id);
+  const paths = ['README.md', 'extra.ts'];
+  const options = {trigger: 'paths', changedPaths: paths};
+  await writeFile(join(root, 'repo', 'extra.ts'), 'export const value = 1;');
+  const since = new Date().toISOString();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const first = await app.index(id, options, since);
+  expect(first?.metrics?.changedPaths).toBe(2);
+  expect(await app.index(id, {...options, changedPaths: [...paths].reverse()}, since)).toBeNull();
+  expect(await app.index(id, options, new Date().toISOString())).not.toBeNull();
+  expect(await app.index(id, {...options, changedPaths: ['README.md']}, since)).not.toBeNull();
+  expect(await app.index(id, options, since)).not.toBeNull();
+  db.prepare("INSERT INTO index_runs(id, started_at, status) VALUES ('failed-batch', ?, 'failed')").run(new Date().toISOString());
+  expect(await app.index(id, options, since)).not.toBeNull();
+  expect(await app.index(id, {...options, verifyContent: true}, since)).not.toBeNull();
+});
+
 it('requires the right coverage and rescans after a later failed writer', async () => {
   await app.index(id);
   const since = new Date().toISOString();

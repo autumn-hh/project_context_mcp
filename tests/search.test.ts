@@ -6,6 +6,7 @@ import { ProjectContextApp } from "../src/core/app.js";
 import { matchingNgramItems } from "../src/search/ngram-index.js";
 import { rrfMerge } from "../src/search/rank-fusion.js";
 import { searchProject } from "../src/search/search-service.js";
+import { rankFiles } from "../src/search/file-search.js";
 import { rebuildRelationTargets } from "../src/code-intelligence/relation-targets.js";
 
 describe("search ranking and recall", () => {
@@ -87,6 +88,54 @@ describe("project graph recall", () => {
     if (previousOutputRoots === undefined) delete process.env.PROJECT_CONTEXT_ALLOWED_OUTPUT_ROOTS;
     else process.env.PROJECT_CONTEXT_ALLOWED_OUTPUT_ROOTS = previousOutputRoots;
     await rm(tempRoot, { recursive: true, force: true });
+  });
+
+  it("keeps a long source path in the candidate pool despite many short copies", async () => {
+    const app = await ProjectContextApp.create();
+    try {
+      const { id } = await app.openProject(projectRoot);
+      const source = "src/output/features/deep/service";
+      await mkdir(join(projectRoot, source), {recursive: true});
+      await writeFile(join(projectRoot, source, "panel.ts"), "export const live = true;");
+      for (let i = 0; i < 65; i++) {
+        const dir = join(projectRoot, "output", String(i));
+        await mkdir(dir, {recursive: true});
+        await writeFile(join(dir, "panel.ts"), "export const copy = true;");
+      }
+      await app.index(id);
+      const db = app.projects.projectDatabase(id);
+      try {
+        expect(rankFiles(db, "panel.ts", [], 1).ranked[0]?.path).toBe(source + "/panel.ts");
+      } finally { db.close(); }
+      expect(app.findFiles(id, "panel.ts", 1).files[0]?.path).toBe(source + "/panel.ts");
+      expect(app.findFiles(id, "output/0/panel.ts", 1).files[0]?.path).toBe("output/0/panel.ts");
+    } finally { app.close(); }
+  });
+
+  it("prefers editable sources but preserves explicit runtime and backup lookups", async () => {
+    const paths = ["output/local/webapps/app", "backups/old", "we/src/main/webapp"];
+    for (const dir of paths) {
+      await mkdir(join(projectRoot, dir), {recursive: true});
+      await writeFile(join(projectRoot, dir, "desk.ts"), "export function labDeskEntry() { return 1; }");
+    }
+    const app = await ProjectContextApp.create();
+    try {
+      const {id} = await app.openProject(projectRoot);
+      await app.index(id);
+      const source = "we/src/main/webapp/desk.ts";
+      expect(app.findFiles(id, "desk.ts").files[0]?.path).toBe(source);
+      expect(app.context(id, "labDeskEntry").relevant[0]?.source).toBe(source);
+      for (const dir of paths.slice(0, 2)) {
+        const path = dir + "/desk.ts";
+        expect(app.findFiles(id, path.replaceAll("/", "\\")).files[0]?.path).toBe(path);
+      }
+      const db = app.projects.projectDatabase(id);
+      try {
+        const hits = searchProject(db, "labDeskEntry", 10);
+        expect(hits[0]?.source).toBe(source);
+        expect(hits.some(h => h.source?.startsWith("output/"))).toBe(true);
+      } finally { db.close(); }
+    } finally { app.close(); }
   });
 
   it("ranks unique files by task and by literal path in context and file lookup", async () => {

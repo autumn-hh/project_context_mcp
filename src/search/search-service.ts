@@ -51,6 +51,7 @@ export function searchProject(
   if (!Number.isFinite(limit) || limit <= 0) return [];
   const ftsQuery = toFtsQuery(query);
   if (!ftsQuery) return [];
+  const copy = copyPathMatcher(query);
   const perKind = Math.max(limit * 3, 20);
   const chunks = db.prepare(`
     SELECT c.id, c.source_path, c.content, c.start_line, bm25(chunks_fts, 0, 2, 1) AS rank
@@ -116,11 +117,11 @@ export function searchProject(
     (hit) => hit.id,
   ).map(({ item, score }) => ({
     item: knowledgeById.get(item.id) ?? item,
-    score: score * relevanceWeight(item, ranking),
+    score: score * relevanceWeight(item, ranking) * (item.kind !== "memory" && copy(item.source) ? 0.25 : 1),
   })).sort((a, b) => b.score - a.score || a.item.id.localeCompare(b.item.id));
   const direct = normalizeFusionScores(fused);
   const directIds = new Set(direct.map(({ hit }) => hit.id));
-  const related = graphRelatedHits(db, direct.slice(0, 20), ranking)
+  const related = graphRelatedHits(db, direct.slice(0, 20), ranking, copy)
     .filter(({ hit }) => !directIds.has(hit.id));
   const relatedLimit = Math.min(MAX_RELATED_RESULTS, Math.floor(limit / 4));
   const selectedRelated = related.slice(0, relatedLimit);
@@ -141,7 +142,7 @@ function normalizeFusionScores(fused: Array<FusedItem<SearchHit>>): ScoredHit[] 
   }));
 }
 
-function graphRelatedHits(db: SqliteDatabase, seeds: ScoredHit[], ranking: SearchRankingSettings): ScoredHit[] {
+function graphRelatedHits(db: SqliteDatabase, seeds: ScoredHit[], ranking: SearchRankingSettings, copy: ReturnType<typeof copyPathMatcher>): ScoredHit[] {
   const symbolSeeds = seeds
     .filter(({ hit }) => hit.kind === "symbol")
     .map(({ hit, score }) => ({ id: hit.id, score }))
@@ -179,7 +180,7 @@ function graphRelatedHits(db: SqliteDatabase, seeds: ScoredHit[], ranking: Searc
     .map(([id, info]) => ({ hit: ngramHit(db, "symbol", id, 0, ""), score: info.score }))
     .filter((item): item is { hit: SearchHit; score: number } => item.hit !== null)
     .map(({ hit, score }) => {
-      const adjustedScore = score * relevanceWeight(hit, ranking);
+      const adjustedScore = score * relevanceWeight(hit, ranking) * (copy(hit.source) ? 0.25 : 1);
       return { hit: { ...hit, score: adjustedScore }, score: adjustedScore };
     })
     .sort((a, b) => b.score - a.score || a.hit.id.localeCompare(b.hit.id));
@@ -301,6 +302,19 @@ function relevanceWeight(hit: SearchHit, ranking: SearchRankingSettings): number
   if (hit.kind === "memory") return ranking.memory;
   if (hit.kind === "symbol") return isLowRelevancePath(hit.source) ? ranking.lowRelevanceSymbol : ranking.businessSymbol;
   return isLowRelevancePath(hit.source) ? ranking.lowRelevanceChunk : ranking.businessChunk;
+}
+
+// Restrict generic folder names to the project root, so src/output remains business code.
+export function copyPathMatcher(query: string) {
+  const request = query.toLowerCase().replaceAll("\\", "/");
+  const wantsBackup = /备份|快照|基线|\b(?:backups?|baseline)\b/u.test(request);
+  const wantsOutput = /运行副本|构建产物|输出目录|\b(?:output|webapps|catalina)\b/u.test(request);
+  return (source: string | null): boolean => {
+    if (!source) return false;
+    const path = source.toLowerCase().replaceAll("\\", "/");
+    if (path.startsWith("output/")) return !wantsOutput && !(wantsBackup && /[/](?:backups?|baseline)[/]/u.test(path));
+    return !wantsBackup && /^backups?[/]/u.test(path);
+  };
 }
 
 function isLowRelevancePath(source: string | null): boolean {

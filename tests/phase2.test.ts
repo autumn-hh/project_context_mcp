@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { analyzeCode } from "../src/code-intelligence/tree-sitter-analyzer.js";
 import { openDatabase } from "../src/storage/database.js";
-import { migrateProject, migrateRegistry, PROJECT_SCHEMA_VERSION } from "../src/storage/schema.js";
+import { migrateProject, migrateRegistry, PROJECT_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION } from "../src/storage/schema.js";
 import { restoreSchema10Ngrams } from "./helpers/schema.js";
 
 const temporaryDirectories: string[] = [];
@@ -135,7 +135,8 @@ describe("Phase 2 foundations", () => {
       `);
       db.pragma("user_version = 1");
       migrateRegistry(db);
-      expect(db.pragma("user_version", { simple: true })).toBe(3);
+      expect(db.pragma("user_version", { simple: true })).toBe(REGISTRY_SCHEMA_VERSION);
+      expect(db.prepare("SELECT request_id, project_id, root_path, git FROM project_creation_receipts").all()).toEqual([]);
       expect(db.prepare("SELECT storage_layout FROM projects").pluck().get()).toBeNull();
       expect(db.prepare("SELECT name FROM projects WHERE id = 'prj_legacy'").pluck().get()).toBe("Legacy");
       expect(db.prepare("SELECT archived_at FROM projects WHERE id = 'prj_legacy'").pluck().get()).toBeNull();

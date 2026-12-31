@@ -155,6 +155,22 @@ function coveredSince(db: SqliteDatabase, time: string, requireContent: boolean)
   ).get(requireContent ? "last_verified_index" : "last_full_index", time));
 }
 
+// One bounded receipt per project. Never store the raw watcher paths here.
+function watchBatchKey(options: IndexOptions): string | undefined {
+  if (options.trigger !== 'paths' || options.verifyContent || !options.changedPaths?.length) return;
+  const paths = [...new Set(options.changedPaths)].sort();
+  return createHash('sha256').update(JSON.stringify(paths)).digest('hex');
+}
+
+function coveredBatch(db: SqliteDatabase, since: string, key: string): boolean {
+  // A different, failed or interrupted writer invalidates the previous receipt.
+  return Boolean(db.prepare(
+    "SELECT 1 FROM index_runs WHERE rowid=(SELECT max(rowid) FROM index_runs) " +
+    "AND status='completed' AND errors_json='[]' AND started_at > ? " +
+    "AND id || ':' || ? = (SELECT value FROM metadata WHERE key='last_watch_batch')",
+  ).get(since, key));
+}
+
 export class ProjectContextApp {
   readonly projects: ProjectService;
 
@@ -416,7 +432,14 @@ export class ProjectContextApp {
           const requireContent = !!options.changedPaths || !!options.verifyContent ||
             ["overflow", "unknown-event", "baseline", "ignore-change"].includes(options.trigger ?? "");
           if (watchSince && coveredSince(db, watchSince, requireContent)) return null;
-          return this.runIndex(db, project, projectId, options, runId);
+          const batch = watchBatchKey(options);
+          if (watchSince && batch && coveredBatch(db, watchSince, batch)) return null;
+          const result = await this.runIndex(db, project, projectId, options, runId);
+          if (batch && result.metrics?.changedPaths && !result.errors.length) {
+            db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES ('last_watch_batch', ?)")
+              .run(runId + ':' + batch);
+          }
+          return result;
         });
       });
     } finally {
